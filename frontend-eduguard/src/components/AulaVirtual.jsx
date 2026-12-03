@@ -741,6 +741,18 @@ export default function AulaVirtual({
     }, 3500);
 
     let pingIntervalAula = null;
+    // Watchdog anti-congelamiento: limpia frames si un celular se bloquea o pierde red > 4.5s
+    const staleStreamTimer = setInterval(() => {
+      const ahora = Date.now();
+      if (rol === "docente") {
+        setStreamVideoEstudiantes((prev) => {
+          if (prev._ultimoTs && ahora - prev._ultimoTs > 4500) {
+            return {};
+          }
+          return prev;
+        });
+      }
+    }, 2500);
 
     try {
       const wsUrl = getWsAulaUrl(aulaId);
@@ -833,20 +845,42 @@ export default function AulaVirtual({
               }
             }
           } else if (mensaje.tipo === "STREAM_VIDEO_DOCENTE") {
-            if (rol === "estudiante" && mensaje.stream_data) {
-              setStreamVideoDocente(mensaje.stream_data);
+            if (rol === "estudiante") {
+              if (mensaje.camara_activa === false || !mensaje.stream_data) {
+                setStreamVideoDocente(null);
+                setCamaraDocenteActiva(false);
+              } else {
+                setStreamVideoDocente(mensaje.stream_data);
+                setCamaraDocenteActiva(true);
+              }
             }
           } else if (mensaje.tipo === "STREAM_VIDEO_ESTUDIANTE") {
-            if (rol === "docente" && mensaje.stream_data) {
+            if (rol === "docente") {
               const estId = mensaje.estudiante_id ? String(mensaje.estudiante_id) : "";
               const estNom = mensaje.estudiante || "";
-              setStreamVideoEstudiantes((prev) => ({
-                ...prev,
-                ...(estId ? { [estId]: mensaje.stream_data } : {}),
-                ...(estNom ? { [estNom]: mensaje.stream_data } : {}),
-                _ultimo: mensaje.stream_data,
-                _ultimoNombre: estNom
-              }));
+              if (mensaje.camara_activa === false || !mensaje.stream_data) {
+                setStreamVideoEstudiantes((prev) => {
+                  const next = { ...prev };
+                  if (estId) delete next[estId];
+                  if (estNom) delete next[estNom];
+                  if (!estNom || next._ultimoNombre === estNom || next._ultimoId === estId) {
+                    delete next._ultimo;
+                    delete next._ultimoNombre;
+                    delete next._ultimoId;
+                  }
+                  return next;
+                });
+              } else {
+                setStreamVideoEstudiantes((prev) => ({
+                  ...prev,
+                  ...(estId ? { [estId]: mensaje.stream_data } : {}),
+                  ...(estNom ? { [estNom]: mensaje.stream_data } : {}),
+                  _ultimo: mensaje.stream_data,
+                  _ultimoNombre: estNom,
+                  _ultimoId: estId,
+                  _ultimoTs: Date.now()
+                }));
+              }
             }
           } else if (mensaje.tipo === "pantalla_frame") {
             if (mensaje.frame) {
@@ -895,6 +929,7 @@ export default function AulaVirtual({
 
     return () => {
       desmontado = true;
+      if (staleStreamTimer) clearInterval(staleStreamTimer);
       if (pingIntervalAula) clearInterval(pingIntervalAula);
       if (fallbackTimer) clearInterval(fallbackTimer);
       if (frameIntervalRef.current) {
@@ -905,6 +940,23 @@ export default function AulaVirtual({
       if (ws) {
         if (ws.readyState === WebSocket.OPEN) {
           try {
+            if (rol === "estudiante") {
+              ws.send(JSON.stringify({
+                tipo: "STREAM_VIDEO_ESTUDIANTE",
+                aula_id: aulaId,
+                estudiante: usuario?.nombre || "Estudiante",
+                estudiante_id: usuario?.id || "estudiante",
+                camara_activa: false,
+                stream_data: null
+              }));
+            } else if (rol === "docente") {
+              ws.send(JSON.stringify({
+                tipo: "STREAM_VIDEO_DOCENTE",
+                aula_id: aulaId,
+                camara_activa: false,
+                stream_data: null
+              }));
+            }
             ws.send(JSON.stringify({ tipo: "leave" }));
           } catch {}
         }
@@ -1998,7 +2050,9 @@ export default function AulaVirtual({
   const handleToggleCamara = () => {
     if (!streamLocal || estadoCamara !== "activa") {
       setCamaraActiva(true);
-      setCamaraDocenteActiva(true);
+      if (rol === "docente") {
+        setCamaraDocenteActiva(true);
+      }
       iniciarCamara();
     } else {
       const nuevo = !camaraActiva;
@@ -2010,6 +2064,26 @@ export default function AulaVirtual({
         streamRef.current.getVideoTracks().forEach((track) => {
           track.enabled = nuevo;
         });
+      }
+      // Notificar inmediatamente a los demás participantes cuando se apaga la cámara para evitar imagen congelada
+      if (!nuevo && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        if (rol === "estudiante") {
+          wsRef.current.send(JSON.stringify({
+            tipo: "STREAM_VIDEO_ESTUDIANTE",
+            aula_id: aulaId,
+            estudiante: usuario?.nombre || "Estudiante",
+            estudiante_id: usuario?.id || "estudiante",
+            camara_activa: false,
+            stream_data: null
+          }));
+        } else if (rol === "docente") {
+          wsRef.current.send(JSON.stringify({
+            tipo: "STREAM_VIDEO_DOCENTE",
+            aula_id: aulaId,
+            camara_activa: false,
+            stream_data: null
+          }));
+        }
       }
     }
   };
@@ -2706,64 +2780,69 @@ export default function AulaVirtual({
                 <div className="w-full shrink-0 rounded-2xl bg-white border-2 border-indigo-400/70 hover:border-indigo-500 transition-all overflow-hidden shadow-sm flex flex-col group">
                   {/* Contenedor de video con exactamente la misma altura/proporción que la cámara del docente */}
                   <div className="relative w-full aspect-[4/3] md:h-[210px] bg-slate-950 overflow-hidden shrink-0">
-                    {camaraActiva ? (
-                      rol === "estudiante" && estadoCamara === "activa" && streamLocal ? (
-                        <video
-                          ref={setVideoRef}
-                          autoPlay
-                          muted
-                          playsInline
-                          className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
-                        />
-                      ) : (() => {
-                        const streamEstudiante =
-                          (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
-                          streamVideoEstudiantes["_ultimo"] ||
-                          null;
-
-                        if (rol === "docente" && streamEstudiante) {
-                          return (
-                            <img
-                              src={streamEstudiante}
-                              alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
-                              className="w-full h-full object-cover select-none"
-                            />
-                          );
-                        }
-
-                        return (
+                    {rol === "estudiante" ? (
+                      camaraActiva ? (
+                        estadoCamara === "activa" && streamLocal ? (
+                          <video
+                            ref={setVideoRef}
+                            autoPlay
+                            muted
+                            playsInline
+                            className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
+                          />
+                        ) : (
                           <div className="absolute inset-0 bg-gradient-to-br from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center text-center p-3">
-                            <div className="relative mb-2">
-                              <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-md shadow-indigo-500/20">
-                                {rol === "docente"
-                                  ? inicialesEstudianteMuestra
-                                  : (usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES")}
-                              </div>
-                              <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white animate-pulse" />
+                            <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-md mb-2">
+                              {usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES"}
                             </div>
-                            <span className="text-xs font-bold text-slate-900 truncate max-w-[200px]">
-                              {rol === "docente"
-                                ? (alumnoMuestra?.nombre || "Esperando estudiantes...")
-                                : nombreEstudianteActivo}
-                            </span>
-                            {rol === "estudiante" && (
-                              <button
-                                onClick={() => iniciarCamara()}
-                                className="mt-2 text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-300 flex items-center gap-1 transition-all cursor-pointer shadow-xs active:scale-95"
-                              >
-                                <Camera size={11} />
-                                <span>Encender Cámara</span>
-                              </button>
-                            )}
+                            <span className="text-xs font-bold text-slate-900 truncate max-w-[200px]">{nombreEstudianteActivo}</span>
+                            <button
+                              onClick={() => iniciarCamara()}
+                              className="mt-2 text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-300 flex items-center gap-1 transition-all cursor-pointer shadow-xs active:scale-95"
+                            >
+                              <Camera size={11} />
+                              <span>Encender Cámara</span>
+                            </button>
                           </div>
+                        )
+                      ) : (
+                        <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs gap-1.5">
+                          <VideoOff size={26} className="text-slate-400" />
+                          <span>Tu cámara está apagada</span>
+                        </div>
+                      )
+                    ) : (() => {
+                      /* En modo DOCENTE, este recuadro depende SOLO de la cámara del estudiante (nunca de la cámara local del docente) */
+                      const streamEstudiante =
+                        (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
+                        streamVideoEstudiantes["_ultimo"] ||
+                        null;
+
+                      if (streamEstudiante) {
+                        return (
+                          <img
+                            src={streamEstudiante}
+                            alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
+                            className="w-full h-full object-cover select-none"
+                          />
                         );
-                      })()
-                    ) : (
-                      <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs gap-1.5">
-                        <VideoOff size={26} className="text-slate-400" />
-                        <span>{rol === "docente" ? "Cámara del alumno apagada" : "Tu cámara está apagada"}</span>
-                      </div>
-                    )}
+                      }
+
+                      return (
+                        <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-center p-3 text-slate-500 gap-1.5">
+                          <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-sm">
+                            {inicialesEstudianteMuestra}
+                          </div>
+                          <span className="text-xs font-bold text-slate-800 truncate max-w-[200px]">
+                            {alumnoMuestra?.nombre || "Esperando estudiantes..."}
+                          </span>
+                          <span className="text-[10px] text-slate-500 flex items-center gap-1 font-medium">
+                            <VideoOff size={12} className="text-slate-400" />
+                            <span>{alumnoMuestra ? "Cámara del alumno apagada" : "Sin alumnos conectados"}</span>
+                          </span>
+                        </div>
+                      );
+                    })()}
 
                     {/* Badge único y discreto en esquina superior derecha (sin tapar el rostro) */}
                     {(() => {
@@ -3094,64 +3173,68 @@ export default function AulaVirtual({
 
               {/* Tile 2: Estudiante Activo (Tu Cámara con Biometría en Vivo) */}
               <div className="rounded-2xl bg-white border-2 border-indigo-400 p-4 relative overflow-hidden shadow-sm flex flex-col justify-between min-h-[280px]">
-                {camaraActiva ? (
-                  rol === "estudiante" && estadoCamara === "activa" && streamLocal ? (
-                    <video
-                      ref={setVideoRef}
-                      autoPlay
-                      muted
-                      playsInline
-                      className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
-                    />
-                  ) : (() => {
-                    const streamEstudiante =
-                      (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
-                      streamVideoEstudiantes["_ultimo"] ||
-                      null;
-
-                    if (rol === "docente" && streamEstudiante) {
-                      return (
-                        <div className="absolute inset-0 bg-slate-950 relative overflow-hidden flex items-center justify-center">
-                          <img
-                            src={streamEstudiante}
-                            alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
-                            className="w-full h-full object-cover select-none"
-                          />
-                          <div className="absolute top-2.5 left-2.5 z-20 bg-indigo-600/95 text-white font-mono font-bold text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md border border-white/20">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            <span>ALUMNO EN VIVO</span>
-                          </div>
-                          <div className="absolute inset-0 bg-gradient-to-t from-slate-900/60 via-transparent to-transparent pointer-events-none" />
-                        </div>
-                      );
-                    }
-
-                    return (
+                {rol === "estudiante" ? (
+                  camaraActiva ? (
+                    estadoCamara === "activa" && streamLocal ? (
+                      <video
+                        ref={setVideoRef}
+                        autoPlay
+                        muted
+                        playsInline
+                        className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
+                      />
+                    ) : (
                       <div className="absolute inset-0 bg-gradient-to-tr from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center p-4">
-                        <div className="relative mb-3">
-                          <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-2xl text-white shadow-md shadow-indigo-500/20">
-                            {rol === "docente"
-                              ? inicialesEstudianteMuestra
-                              : (usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES")}
-                          </div>
-                          <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 border-2 border-white animate-pulse" />
+                        <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-2xl text-white shadow-md mb-3">
+                          {usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES"}
                         </div>
-                        <span className="text-sm font-bold text-slate-900">
-                          {rol === "docente" ? (alumnoMuestra?.nombre || "Esperando estudiantes...") : nombreEstudianteActivo}
-                        </span>
-                        <span className="text-xs text-indigo-700 flex items-center gap-1.5 mt-1 font-bold">
-                          <span className="w-2 h-2 rounded-full bg-indigo-500 animate-ping" />
-                          {rol === "docente" ? (alumnoMuestra ? "Alumno Sincronizado en Vivo" : "Esperando alumnos en sala") : "Cámara Asistida Activa"}
-                        </span>
+                        <span className="text-sm font-bold text-slate-900">{nombreEstudianteActivo}</span>
+                      </div>
+                    )
+                  ) : (
+                    <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs">
+                      <VideoOff size={32} className="mb-2 text-slate-400" />
+                      <span>Tu cámara está apagada</span>
+                    </div>
+                  )
+                ) : (() => {
+                  const streamEstudiante =
+                    (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
+                    streamVideoEstudiantes["_ultimo"] ||
+                    null;
+
+                  if (streamEstudiante) {
+                    return (
+                      <div className="absolute inset-0 bg-slate-950 relative overflow-hidden flex items-center justify-center">
+                        <img
+                          src={streamEstudiante}
+                          alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
+                          className="w-full h-full object-cover select-none"
+                        />
+                        <div className="absolute top-2.5 left-2.5 z-20 bg-indigo-600/95 text-white font-mono font-bold text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md border border-white/20">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          <span>ALUMNO EN VIVO</span>
+                        </div>
+                        <div className="absolute inset-0 bg-gradient-to-t from-slate-900/60 via-transparent to-transparent pointer-events-none" />
                       </div>
                     );
-                  })()
-                ) : (
-                  <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs">
-                    <VideoOff size={32} className="mb-2 text-slate-400" />
-                    <span>{rol === "docente" ? "Cámara del alumno apagada" : "Tu cámara está apagada"}</span>
-                  </div>
-                )}
+                  }
+
+                  return (
+                    <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center p-4 text-slate-500 gap-1.5">
+                      <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-2xl text-white shadow-md mb-1">
+                        {inicialesEstudianteMuestra}
+                      </div>
+                      <span className="text-sm font-bold text-slate-900">
+                        {alumnoMuestra?.nombre || "Esperando estudiantes..."}
+                      </span>
+                      <span className="text-xs text-slate-500 flex items-center gap-1.5 font-medium">
+                        <VideoOff size={14} className="text-slate-400" />
+                        <span>{alumnoMuestra ? "Cámara del alumno apagada" : "Esperando alumnos en sala"}</span>
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 <div className="relative z-10 flex justify-between items-center text-xs">
                   <span className="badge-pill bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono">

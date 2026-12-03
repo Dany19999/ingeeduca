@@ -257,20 +257,37 @@ export default function DashboardDocente({
               if (data.mensaje.remitente !== usuarioActivo?.nombre) {
                 setMensajesNoLeidosDocente((n) => n + 1);
               }
-            } else if (data.tipo === "STREAM_VIDEO_ESTUDIANTE" && data.stream_data) {
+            } else if (data.tipo === "STREAM_VIDEO_ESTUDIANTE") {
               const key = data.estudiante_id ? String(data.estudiante_id) : (data.estudiante || "estudiante");
               const init = (data.estudiante || "").substring(0, 2).toUpperCase();
-              setStreamEstudiantesMap((prev) => ({
-                ...prev,
-                [key]: data.stream_data,
-                ...(data.estudiante ? {
-                  [data.estudiante]: data.stream_data,
-                  [data.estudiante.toLowerCase()]: data.stream_data
-                } : {}),
-                ...(init ? { [init]: data.stream_data } : {}),
-                _ultimo: data.stream_data,
-                _ultimoNombre: data.estudiante || ""
-              }));
+              if (data.camara_activa === false || !data.stream_data) {
+                setStreamEstudiantesMap((prev) => {
+                  const next = { ...prev };
+                  delete next[key];
+                  if (data.estudiante) {
+                    delete next[data.estudiante];
+                    delete next[data.estudiante.toLowerCase()];
+                  }
+                  if (init) delete next[init];
+                  if (!data.estudiante || next._ultimoNombre === data.estudiante) {
+                    delete next._ultimo;
+                    delete next._ultimoNombre;
+                  }
+                  return next;
+                });
+              } else {
+                setStreamEstudiantesMap((prev) => ({
+                  ...prev,
+                  [key]: data.stream_data,
+                  ...(data.estudiante ? {
+                    [data.estudiante]: data.stream_data,
+                    [data.estudiante.toLowerCase()]: data.stream_data
+                  } : {}),
+                  ...(init ? { [init]: data.stream_data } : {}),
+                  _ultimo: data.stream_data,
+                  _ultimoNombre: data.estudiante || ""
+                }));
+              }
             } else if (data.tipo === "INCIDENTE_CONDUCTA" || data.tipo === "ALERTA_EMITIDA") {
               setAlertasEnVivo((prev) => [data, ...prev]);
               mostrarToast(`🚨 Alerta IA: ${data.incidente || "Incidente"} - ${data.estudiante || "Estudiante"}`);
@@ -575,20 +592,37 @@ export default function DashboardDocente({
               if (data.mensaje.remitente !== usuarioActivo?.nombre) {
                 setMensajesNoLeidosDocente((n) => n + 1);
               }
-            } else if (data.tipo === "STREAM_VIDEO_ESTUDIANTE" && data.stream_data) {
+            } else if (data.tipo === "STREAM_VIDEO_ESTUDIANTE") {
               const key = data.estudiante_id ? String(data.estudiante_id) : (data.estudiante || "estudiante");
               const init = (data.estudiante || "").substring(0, 2).toUpperCase();
-              setStreamEstudiantesMap((prev) => ({
-                ...prev,
-                [key]: data.stream_data,
-                ...(data.estudiante ? {
-                  [data.estudiante]: data.stream_data,
-                  [data.estudiante.toLowerCase()]: data.stream_data
-                } : {}),
-                ...(init ? { [init]: data.stream_data } : {}),
-                _ultimo: data.stream_data,
-                _ultimoNombre: data.estudiante || ""
-              }));
+              if (data.camara_activa === false || !data.stream_data) {
+                setStreamEstudiantesMap((prev) => {
+                  const next = { ...prev };
+                  delete next[key];
+                  if (data.estudiante) {
+                    delete next[data.estudiante];
+                    delete next[data.estudiante.toLowerCase()];
+                  }
+                  if (init) delete next[init];
+                  if (!data.estudiante || next._ultimoNombre === data.estudiante) {
+                    delete next._ultimo;
+                    delete next._ultimoNombre;
+                  }
+                  return next;
+                });
+              } else {
+                setStreamEstudiantesMap((prev) => ({
+                  ...prev,
+                  [key]: data.stream_data,
+                  ...(data.estudiante ? {
+                    [data.estudiante]: data.stream_data,
+                    [data.estudiante.toLowerCase()]: data.stream_data
+                  } : {}),
+                  ...(init ? { [init]: data.stream_data } : {}),
+                  _ultimo: data.stream_data,
+                  _ultimoNombre: data.estudiante || ""
+                }));
+              }
             }
           } catch {}
         };
@@ -974,6 +1008,12 @@ export default function DashboardDocente({
 
     if (wsAulaDocenteRef.current && wsAulaDocenteRef.current.readyState === WebSocket.OPEN) {
       wsAulaDocenteRef.current.send(JSON.stringify({ tipo: "pantalla", pantalla: stopPayload }));
+      wsAulaDocenteRef.current.send(JSON.stringify({
+        tipo: "STREAM_VIDEO_DOCENTE",
+        aula_id: "AULA-101",
+        camara_activa: false,
+        stream_data: null
+      }));
     }
     fetch(`${API_URL}/api/salas/AULA-101/pantalla`, {
       method: "POST",
