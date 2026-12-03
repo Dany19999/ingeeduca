@@ -508,10 +508,6 @@ export default function DashboardEstudiante({
             <div className="absolute top-0 right-0 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
 
             <div className="max-w-2xl space-y-2 relative z-10">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-emerald-300 text-xs font-bold">
-                <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-                Plataforma de Acompañamiento Sincrónico
-              </div>
               <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
                 Bienvenido, <span className="text-emerald-400">{usuarioActivo?.nombre || "Estimado Estudiante"}</span>
               </h1>
@@ -797,9 +793,6 @@ export default function DashboardEstudiante({
                       <Activity className="w-4 h-4 text-emerald-600" />
                       <span>Mi Enfoque y Ritmo de Estudio</span>
                     </h4>
-                    <span className="badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      Constante
-                    </span>
                   </div>
 
                   <div className="space-y-3">
