@@ -730,11 +730,12 @@ export default function AulaVirtual({
     sincronizarPorHTTP();
     fallbackTimer = setInterval(sincronizarPorHTTP, 2500);
 
+    let pingIntervalAula = null;
+
     try {
       const wsUrl = getWsAulaUrl(aulaId);
       ws = new WebSocket(wsUrl);
       wsRef.current = ws;
-      let pingIntervalAula = null;
 
       ws.onopen = () => {
         if (!desmontado && ws.readyState === WebSocket.OPEN) {
