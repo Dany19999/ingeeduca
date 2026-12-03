@@ -1414,28 +1414,6 @@ export default function DashboardDocente({
               {seccionActiva === "analitica" && "Analítica de Atención"}
               {seccionActiva === "asistente" && "Asistente de Cátedra"}
             </h2>
-
-            {seccionActiva === "monitoreo" ? (
-              <span className="hidden sm:inline-flex badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                Sesión en Vivo
-              </span>
-            ) : (seccionActiva === "estudiantes" || seccionActiva === "matriz") ? (
-              <span className="hidden sm:inline-flex badge-pill bg-blue-50 text-blue-700 border border-blue-200 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
-                Padrón Oficial
-              </span>
-            ) : seccionActiva === "asistente" ? (
-              <span className="hidden sm:inline-flex badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                Tutor IA
-              </span>
-            ) : (
-              <span className="hidden sm:inline-flex badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                Clase en Curso
-              </span>
-            )}
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
@@ -1468,10 +1446,6 @@ export default function DashboardDocente({
               <div className="absolute top-0 right-0 w-96 h-96 bg-blue-500/10 rounded-full blur-3xl pointer-events-none" />
 
               <div className="space-y-3 max-w-2xl relative z-10">
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/20 border border-blue-400/35 text-blue-300 text-xs font-bold">
-                  <GraduationCap className="w-3.5 h-3.5 text-blue-400" />
-                  Directorio Institucional • Padrón General de Estudiantes
-                </div>
                 <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
                   Matriz de Alumnos y <span className="text-blue-400">Récord Académico</span>
                 </h1>
@@ -2076,21 +2050,6 @@ export default function DashboardDocente({
                         ? `Emitiendo: ${tipoTransmision === "pantalla" ? "Pantalla Compartida" : "Cámara Web"} (${softwareTransmitido})`
                         : "Transmisión en espera de inicio por el docente"}
                     </span>
-                  </div>
-
-                  {/* Selector rápido del software activo para el aula */}
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider hidden md:inline">Software:</span>
-                    <select
-                      value={softwareTransmitido}
-                      onChange={(e) => setSoftwareTransmitido(e.target.value)}
-                      className="bg-slate-800 border border-slate-700 text-emerald-300 text-xs font-bold rounded-xl px-2.5 py-1 outline-none focus:border-emerald-500 cursor-pointer"
-                    >
-                      <option value="Autodesk Revit 2026">Autodesk Revit 2026 (BIM)</option>
-                      <option value="S10 Costos y Presupuestos">S10 Presupuestos & APU</option>
-                      <option value="AutoCAD Civil 3D">AutoCAD Civil 3D (Vial)</option>
-                      <option value="Cámara Web / Explicación Pizarra">Cámara Docente / Pizarra</option>
-                    </select>
                   </div>
                 </div>
 
