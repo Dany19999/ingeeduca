@@ -728,7 +728,16 @@ export default function AulaVirtual({
     };
 
     sincronizarPorHTTP();
-    fallbackTimer = setInterval(sincronizarPorHTTP, 2500);
+    // Respaldo HTTP inteligente: solo consulta cada 12s si WS está sano, o cada 3.5s si WS cayó
+    let ticksFallback = 0;
+    fallbackTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      ticksFallback += 1;
+      const wsActivo = wsRef.current && wsRef.current.readyState === WebSocket.OPEN;
+      if (!wsActivo || ticksFallback % 4 === 0) {
+        sincronizarPorHTTP();
+      }
+    }, 3500);
 
     let pingIntervalAula = null;
 
@@ -920,9 +929,9 @@ export default function AulaVirtual({
 
     const canvas = canvasDocenteStreamRef.current || document.createElement("canvas");
     canvasDocenteStreamRef.current = canvas;
-    canvas.width = 480;
-    canvas.height = 270;
-    const ctx = canvas.getContext("2d");
+    canvas.width = 420;
+    canvas.height = 236;
+    const ctx = canvas.getContext("2d", { alpha: false });
 
     const auxVideo = document.createElement("video");
     auxVideo.srcObject = streamLocal;
@@ -932,6 +941,10 @@ export default function AulaVirtual({
 
     timerStreamDocenteRef.current = setInterval(() => {
       try {
+        if (typeof document !== "undefined" && document.hidden) return;
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 120000) return;
+
         const vid =
           videoDocenteDomRef.current && videoDocenteDomRef.current.videoWidth > 0
             ? videoDocenteDomRef.current
@@ -939,11 +952,11 @@ export default function AulaVirtual({
             ? auxVideo
             : null;
 
-        if (vid && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        if (vid) {
           ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.5);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.42);
 
-          wsRef.current.send(
+          ws.send(
             JSON.stringify({
               tipo: "STREAM_VIDEO_DOCENTE",
               aula_id: aulaId,
@@ -954,7 +967,7 @@ export default function AulaVirtual({
       } catch (err) {
         // Silencioso por rendimiento continuo
       }
-    }, 75); // ~13.3 FPS
+    }, 200); // ~5 FPS con control de backpressure para evitar congestión en móviles/Render
 
     return () => {
       if (timerStreamDocenteRef.current) {
@@ -980,9 +993,9 @@ export default function AulaVirtual({
 
     const canvas = canvasEstudianteStreamRef.current || document.createElement("canvas");
     canvasEstudianteStreamRef.current = canvas;
-    canvas.width = 360;
-    canvas.height = 270;
-    const ctx = canvas.getContext("2d");
+    canvas.width = 280;
+    canvas.height = 210;
+    const ctx = canvas.getContext("2d", { alpha: false });
 
     const auxVideo = document.createElement("video");
     auxVideo.srcObject = streamLocal;
@@ -992,6 +1005,10 @@ export default function AulaVirtual({
 
     timerStreamEstudianteRef.current = setInterval(() => {
       try {
+        if (typeof document !== "undefined" && document.hidden) return;
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 100000) return;
+
         const vid =
           videoEstudianteRef.current && videoEstudianteRef.current.videoWidth > 0
             ? videoEstudianteRef.current
@@ -999,11 +1016,11 @@ export default function AulaVirtual({
             ? auxVideo
             : null;
 
-        if (vid && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        if (vid) {
           ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.45);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.38);
 
-          wsRef.current.send(
+          ws.send(
             JSON.stringify({
               tipo: "STREAM_VIDEO_ESTUDIANTE",
               aula_id: aulaId,
@@ -1016,7 +1033,7 @@ export default function AulaVirtual({
       } catch (err) {
         // Silencioso por rendimiento continuo
       }
-    }, 90); // ~11 FPS
+    }, 300); // ~3.3 FPS ultraligero para celulares (reduce 75% de CPU y ancho de banda)
 
     return () => {
       if (timerStreamEstudianteRef.current) {
@@ -1500,19 +1517,31 @@ export default function AulaVirtual({
         // Inferencia facial 3D MediaPipe para: atento, distraido, triste, alegre
         const predicciones = await modeloIaRef.current.predict(videoEl);
         const tFin = performance.now();
-        setLatenciaMs(Math.max(4, Math.round(tFin - tInicio)));
+        const nuevaLatencia = Math.max(4, Math.round(tFin - tInicio));
+        setLatenciaMs((prev) => (Math.abs(prev - nuevaLatencia) >= 4 ? nuevaLatencia : prev));
 
         if (cancelado || !predicciones || predicciones.length === 0) return;
 
         const motivoIa = predicciones?.meta?.motivo || "";
+        const claseEstable = predicciones?.meta?.claseEstable || "";
 
-        // Seleccionar la clase con mayor probabilidad
+        // Seleccionar la clase ganadora (respetando histéresis anti-parpadeo de MediaPipe 3D)
         let maxProb = -1;
-        let mejorClaseRaw = "";
+        let mejorClaseRaw = claseEstable;
         for (const p of predicciones) {
-          if (p.probability > maxProb) {
+          if (claseEstable && p.className === claseEstable) {
+            maxProb = p.probability;
+          } else if (!claseEstable && p.probability > maxProb) {
             maxProb = p.probability;
             mejorClaseRaw = p.className;
+          }
+        }
+        if (maxProb < 0) {
+          for (const p of predicciones) {
+            if (p.probability > maxProb) {
+              maxProb = p.probability;
+              mejorClaseRaw = p.className;
+            }
           }
         }
 
@@ -1541,17 +1570,27 @@ export default function AulaVirtual({
           conteoDistraccionRef.current = Math.max(0, conteoDistraccionRef.current - 1);
         }
 
-        setIaPrediccionInfo({
-          clase: claseNormalizada,
-          confianza: certPct,
-          motivo: motivoIa,
-          todas: predicciones
+        setIaPrediccionInfo((prev) => {
+          if (
+            prev &&
+            prev.clase === claseNormalizada &&
+            prev.confianza === certPct &&
+            prev.motivo === motivoIa
+          ) {
+            return prev;
+          }
+          return {
+            clase: claseNormalizada,
+            confianza: certPct,
+            motivo: motivoIa,
+            todas: predicciones
+          };
         });
 
         // Si no está temporalmente bloqueado por un clic manual, actualizar UI y persistir
         if (!bloquearSimulacionManual) {
-          setEmocionActual(claseNormalizada);
-          setScoreAtencion(nuevoScore);
+          setEmocionActual((prev) => (prev === claseNormalizada ? prev : claseNormalizada));
+          setScoreAtencion((prev) => (prev === nuevoScore ? prev : nuevoScore));
 
           // Emitir telemetría por WebSocket a los participantes del aula (máximo 1 vez cada 2 segundos)
           const ahoraWs = Date.now();
@@ -1592,11 +1631,11 @@ export default function AulaVirtual({
           }
         }
       } catch (err) {
-        console.warn("[TeachableMachine] Inferencia omitida en este ciclo:", err?.message || err);
+        console.warn("[MediaPipe 3D] Inferencia omitida en este ciclo:", err?.message || err);
       } finally {
         isPredictingRef.current = false;
       }
-    }, 350); // Intervalo optimizado a 350 ms (~2.8 FPS) para evitar calentamiento de CPU y lag móvil
+    }, 400); // Intervalo optimizado a 400 ms (2.5 FPS) con auto-calibración e histéresis
 
     return () => {
       cancelado = true;

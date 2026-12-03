@@ -19,7 +19,7 @@ import {
  * Permite comunicación bidireccional en tiempo real entre docentes y estudiantes
  * mediante WebSocket (/ws/aula/{aula_id}) con persistencia en memoria y API REST.
  */
-export default function ChatEnVivo({
+function ChatEnVivo({
   aulaId = "aula-1",
   usuario = null,
   rol = "estudiante", // "docente" | "estudiante"
@@ -350,4 +350,6 @@ export default function ChatEnVivo({
     </div>
   );
 }
+
+export default React.memo(ChatEnVivo);
 

@@ -193,7 +193,6 @@ export default function DashboardDocente({
   useEffect(() => {
     cargarAlertasIniciales();
     let activo = true;
-    let pingIntervalAlertasDocente = null;
 
     const iniciarWsAlertas = () => {
       try {
@@ -203,17 +202,11 @@ export default function DashboardDocente({
 
         ws.onopen = () => {
           console.log("[Alertas WS] Conexión establecida con la sala AULA-101:", wsUrl);
-          pingIntervalAlertasDocente = setInterval(() => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              try { ws.send(JSON.stringify({ tipo: "ping" })); } catch {}
-            }
-          }, 25000);
         };
 
         ws.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
-            if (data.tipo === "pong") return;
             if (data.tipo === "estado_inicial") {
               if (data.estado?.mensajes && Array.isArray(data.estado.mensajes)) {
                 setMensajesChatDocente((prev) => {
@@ -271,7 +264,6 @@ export default function DashboardDocente({
         };
 
         ws.onclose = () => {
-          if (pingIntervalAlertasDocente) clearInterval(pingIntervalAlertasDocente);
           if (activo) {
             reconnectWsRef.current = setTimeout(iniciarWsAlertas, 3000);
           }
@@ -292,7 +284,6 @@ export default function DashboardDocente({
 
     return () => {
       activo = false;
-      if (pingIntervalAlertasDocente) clearInterval(pingIntervalAlertasDocente);
       if (reconnectWsRef.current) clearTimeout(reconnectWsRef.current);
       if (wsAlertasRef.current) {
         wsAlertasRef.current.close();
@@ -466,7 +457,6 @@ export default function DashboardDocente({
   useEffect(() => {
     let ws = null;
     let activo = true;
-    let pingIntervalAulaDocente = null;
 
     const conectarWsAula = () => {
       try {
@@ -476,12 +466,6 @@ export default function DashboardDocente({
 
         ws.onopen = () => {
           console.log("[Aula Docente WS] Conectado a /ws/aula/AULA-101");
-          pingIntervalAulaDocente = setInterval(() => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              try { ws.send(JSON.stringify({ tipo: "ping" })); } catch {}
-            }
-          }, 25000);
-
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({
               tipo: "join",
@@ -499,7 +483,6 @@ export default function DashboardDocente({
         ws.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
-            if (data.tipo === "pong") return;
             if (data.tipo === "estado_inicial") {
               if (data.estado?.mensajes && Array.isArray(data.estado.mensajes)) {
                 setMensajesChatDocente((prev) => {
@@ -538,7 +521,6 @@ export default function DashboardDocente({
         };
 
         ws.onclose = () => {
-          if (pingIntervalAulaDocente) clearInterval(pingIntervalAulaDocente);
           if (activo) setTimeout(conectarWsAula, 3500);
         };
       } catch (err) {
@@ -550,7 +532,6 @@ export default function DashboardDocente({
 
     return () => {
       activo = false;
-      if (pingIntervalAulaDocente) clearInterval(pingIntervalAulaDocente);
       if (wsAulaDocenteRef.current) wsAulaDocenteRef.current.close();
       if (frameDocenteIntervalRef.current) clearInterval(frameDocenteIntervalRef.current);
       if (streamDocenteRef.current) {
@@ -573,26 +554,23 @@ export default function DashboardDocente({
     tempVideo.playsInline = true;
     tempVideo.play().catch(() => {});
 
+    let ultimoRespaldoHttpPantalla = 0;
+
     frameDocenteIntervalRef.current = setInterval(() => {
       try {
+        if (typeof document !== "undefined" && document.hidden) return;
         const vid = videoDocenteRef.current || tempVideo;
         if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
-          const maxW = 960;
+          const maxW = tipo === "pantalla" ? 720 : 480;
           const scale = Math.min(1, maxW / vid.videoWidth);
           canvas.width = Math.round(vid.videoWidth * scale);
           canvas.height = Math.round(vid.videoHeight * scale);
-          const ctx = canvas.getContext("2d");
+          const ctx = canvas.getContext("2d", { alpha: false });
           ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-          const frameData = canvas.toDataURL("image/jpeg", 0.5);
+          const frameData = canvas.toDataURL("image/jpeg", 0.42);
 
-          // Si es cámara del docente, enviar también STREAM_VIDEO_DOCENTE directo
-          if (tipo === "camara" && wsAulaDocenteRef.current && wsAulaDocenteRef.current.readyState === WebSocket.OPEN) {
-            wsAulaDocenteRef.current.send(JSON.stringify({
-              tipo: "STREAM_VIDEO_DOCENTE",
-              aula_id: "AULA-101",
-              stream_data: frameData
-            }));
-          }
+          const ws = wsAulaDocenteRef.current;
+          const wsListo = ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 160000;
 
           const framePayload = {
             isSharing: true,
@@ -608,25 +586,34 @@ export default function DashboardDocente({
             titulo: titulo
           };
 
-          // 1. Emitir por WebSocket de la sala
-          if (wsAulaDocenteRef.current && wsAulaDocenteRef.current.readyState === WebSocket.OPEN) {
-            wsAulaDocenteRef.current.send(JSON.stringify({ tipo: "pantalla", pantalla: framePayload }));
-            if (tipo === "pantalla") {
-              wsAulaDocenteRef.current.send(JSON.stringify({ tipo: "pantalla_frame", frame: frameData }));
+          // 1. Emitir por WebSocket con control de backpressure (sin duplicar payloads)
+          if (wsListo) {
+            if (tipo === "camara") {
+              ws.send(JSON.stringify({
+                tipo: "STREAM_VIDEO_DOCENTE",
+                aula_id: "AULA-101",
+                stream_data: frameData
+              }));
+            } else {
+              ws.send(JSON.stringify({ tipo: "pantalla", pantalla: framePayload }));
             }
           }
 
-          // 2. Respaldo HTTP REST en background
-          fetch(`${API_URL}/api/salas/AULA-101/pantalla`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(framePayload)
-          }).catch(() => {});
+          // 2. Respaldo HTTP REST solo cada 3 segundos (evita saturar Render con 11 req/s)
+          const ahoraHttp = Date.now();
+          if (ahoraHttp - ultimoRespaldoHttpPantalla >= 3000) {
+            ultimoRespaldoHttpPantalla = ahoraHttp;
+            fetch(`${API_URL}/api/salas/AULA-101/pantalla`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(framePayload)
+            }).catch(() => {});
+          }
         }
       } catch (e) {
         console.warn("Captura de fotograma docente:", e);
       }
-    }, 90);
+    }, 250); // ~4 FPS optimizado con backpressure WS y respaldo HTTP cada 3s
   };
 
   const iniciarCamaraDocente = async (forzarVirtual = false) => {
