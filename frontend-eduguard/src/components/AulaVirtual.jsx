@@ -2545,9 +2545,49 @@ export default function AulaVirtual({
                     </div>
                   )}
                 </div>
+
+                {/* BARRA HORIZONTAL DE TELEMETRÍA GRUPAL AL PIE DEL ESCENARIO (SOLO DOCENTE) */}
+                {rol === "docente" && (
+                  <div className="shrink-0 bg-gradient-to-r from-slate-900 via-slate-950 to-emerald-950 text-white px-4 py-2.5 border-t border-emerald-500/30 flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-1.5">
+                        <Sparkles size={14} className="text-emerald-400 shrink-0" />
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                          Telemetría Grupal
+                        </span>
+                      </div>
+                      <span className="text-base font-black text-emerald-400 font-mono">
+                        {listaEstudiantesActivos.length > 0
+                          ? Math.round(listaEstudiantesActivos.reduce((a, c) => a + (Number(c.atencion) || 85), 0) / listaEstudiantesActivos.length)
+                          : 89}%
+                      </span>
+                      <span className="text-[10px] text-slate-400 hidden sm:inline">
+                        atención promedio
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[10px] font-mono">
+                      <span className="font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                        {listaEstudiantesActivos.length} Alumnos
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 ${
+                        micActivo ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
+                      }`}>
+                        {micActivo ? <Mic size={11} /> : <MicOff size={11} />}
+                        <span>{micActivo ? "Mic Activo" : "Silenciado"}</span>
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 ${
+                        camaraActiva ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
+                      }`}>
+                        {camaraActiva ? <Video size={11} /> : <VideoOff size={11} />}
+                        <span>{camaraActiva ? "Cámara Activa" : "Cámara Off"}</span>
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Tira Lateral de Cámaras (Docente y Estudiante) */}
+              {/* Tira Lateral de Cámaras (Docente y Estudiante - mismo formato cuadrado/4:3) */}
               {!pantallaMaximizada && (
                 <div className="w-full lg:w-80 flex flex-col gap-3 shrink-0 lg:overflow-y-auto lg:max-h-full lg:pr-0.5">
                 
@@ -2558,7 +2598,7 @@ export default function AulaVirtual({
                       iniciarCamara();
                     }
                   }}
-                  className={`w-full shrink-0 aspect-video md:h-48 lg:h-44 rounded-2xl bg-slate-900 border-2 border-emerald-500/70 relative overflow-hidden shadow-sm flex flex-col justify-between p-3 group ${
+                  className={`w-full shrink-0 aspect-[4/3] md:h-[210px] rounded-2xl bg-slate-900 border-2 border-emerald-500/70 relative overflow-hidden shadow-sm flex flex-col justify-between p-3 group ${
                     rol === "docente" && !streamLocal ? "cursor-pointer hover:border-emerald-400" : ""
                   }`}
                 >
@@ -2662,52 +2702,10 @@ export default function AulaVirtual({
                   </div>
                 </div>
 
-                {/* RESUMEN DE ATENCIÓN GRUPAL Y ESTADO DE CABINA (SOLO MODO DOCENTE) */}
-                {rol === "docente" && (
-                  <div className="shrink-0 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-950 to-emerald-950 text-white p-3 border border-emerald-500/40 shadow-sm space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <Sparkles size={14} className="text-emerald-400" />
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
-                          Telemetría de Atención Grupal
-                        </span>
-                      </div>
-                      <span className="text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                        {listaEstudiantesActivos.length} Alumnos
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between bg-white/5 rounded-xl p-2.5 border border-white/10">
-                      <div>
-                        <div className="text-2xl font-black text-emerald-400 font-mono">
-                          {listaEstudiantesActivos.length > 0
-                            ? Math.round(listaEstudiantesActivos.reduce((a, c) => a + (Number(c.atencion) || 85), 0) / listaEstudiantesActivos.length)
-                            : 89}%
-                        </div>
-                        <div className="text-[10px] text-slate-400">Promedio general de atención</div>
-                      </div>
-                      <div className="flex flex-col items-end gap-1.5 text-[10px] font-mono">
-                        <span className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 ${
-                          micActivo ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
-                        }`}>
-                          {micActivo ? <Mic size={11} /> : <MicOff size={11} />}
-                          <span>{micActivo ? "Mic Activo" : "Silenciado"}</span>
-                        </span>
-                        <span className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 ${
-                          camaraActiva ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
-                        }`}>
-                          {camaraActiva ? <Video size={11} /> : <VideoOff size={11} />}
-                          <span>{camaraActiva ? "Cámara Activa" : "Cámara Off"}</span>
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE (VISTA LIMPIA SIN TAPAR EL ROSTRO) */}
-                <div className="w-full shrink-0 rounded-2xl bg-white border border-slate-200 hover:border-emerald-300 transition-all overflow-hidden shadow-sm flex flex-col group">
-                  {/* Contenedor de video 100% despejado con altura mínima garantizada */}
-                  <div className="relative w-full aspect-video min-h-[168px] bg-slate-950 overflow-hidden shrink-0">
+                {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE (MISMO FORMATO CUADRADO/4:3 QUE EL DOCENTE) */}
+                <div className="w-full shrink-0 rounded-2xl bg-white border-2 border-indigo-400/70 hover:border-indigo-500 transition-all overflow-hidden shadow-sm flex flex-col group">
+                  {/* Contenedor de video con exactamente la misma altura/proporción que la cámara del docente */}
+                  <div className="relative w-full aspect-[4/3] md:h-[210px] bg-slate-950 overflow-hidden shrink-0">
                     {camaraActiva ? (
                       rol === "estudiante" && estadoCamara === "activa" && streamLocal ? (
                         <video
