@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { API_URL, getWsAulaUrl, getWsAlertasUrl } from "../config/api.js";
-import * as _tf from "@tensorflow/tfjs";
-import * as tmImage from "@teachablemachine/image";
+import { FaceEmotionEngine } from "../utils/faceEmotionEngine.js";
 import {
   Mic,
   MicOff,
@@ -1383,36 +1382,30 @@ export default function AulaVirtual({
     setOpcionPreguntaSeleccionada(null);
   };
 
-  // Carga defensiva del modelo local de Teachable Machine (/model.json y /metadata.json)
+  // Inicialización defensiva del motor biométrico MediaPipe Face Landmarker 3D (52 Blendshapes)
   useEffect(() => {
+    if (rol !== "estudiante") return;
     let montado = true;
+    const engine = new FaceEmotionEngine();
 
     const cargarModeloDefensivo = async () => {
       try {
-        console.log("[TeachableMachine] Carga defensiva: inicializando modelo...");
-        const baseUrl = window.location.origin;
-        const modelPath = `${baseUrl}/model.json`;
-        const metadataPath = `${baseUrl}/metadata.json`;
+        console.log("[MediaPipe 3D] Inicializando Face Landmarker + Blendshapes...");
+        await engine.init();
 
-        let model = null;
-        try {
-          model = await tmImage.load(modelPath, metadataPath);
-        } catch (absErr) {
-          console.warn("[TeachableMachine] Fallback a rutas relativas directas:", absErr?.message || absErr);
-          model = await tmImage.load("/model.json", "/metadata.json");
-        }
-
-        if (montado && model) {
-          modeloIaRef.current = model;
+        if (montado) {
+          modeloIaRef.current = engine;
           setModeloCargado(true);
-          console.log("[TeachableMachine] Modelo cargado y listo para inferencia. Clases:", model.getClassLabels());
+          console.log("[MediaPipe 3D] Motor facial listo. Clases:", engine.getClassLabels());
+        } else {
+          engine.dispose();
         }
       } catch (err) {
         // En caso de demora o falla, la cámara continúa operando normalmente sin bloquear la interfaz
-        console.warn("[TeachableMachine] Modelo no disponible de inmediato; la cámara opera normalmente:", err?.message || err);
+        console.warn("[MediaPipe 3D] Motor facial no disponible de inmediato; la cámara opera normalmente:", err?.message || err);
         if (montado) {
           setModeloCargado(false);
-          setErrorModelo(err?.message || "Error al cargar modelo");
+          setErrorModelo(err?.message || "Error al cargar MediaPipe");
         }
       }
     };
@@ -1430,9 +1423,11 @@ export default function AulaVirtual({
           // ignore
         }
         modeloIaRef.current = null;
+      } else {
+        engine.dispose();
       }
     };
-  }, []);
+  }, [rol]);
 
   // Función para cambiar manualmente el estado biométrico del estudiante en vivo
   const cambiarEstadoManual = (nuevoEstado) => {
@@ -1501,12 +1496,14 @@ export default function AulaVirtual({
       isPredictingRef.current = true;
       try {
         const tInicio = performance.now();
-        // Inferencia del modelo para las clases: atento, distraido, triste, alegre
+        // Inferencia facial 3D MediaPipe para: atento, distraido, triste, alegre
         const predicciones = await modeloIaRef.current.predict(videoEl);
         const tFin = performance.now();
-        setLatenciaMs(Math.max(8, Math.round(tFin - tInicio)));
+        setLatenciaMs(Math.max(4, Math.round(tFin - tInicio)));
 
         if (cancelado || !predicciones || predicciones.length === 0) return;
+
+        const motivoIa = predicciones?.meta?.motivo || "";
 
         // Seleccionar la clase con mayor probabilidad
         let maxProb = -1;
@@ -1546,6 +1543,7 @@ export default function AulaVirtual({
         setIaPrediccionInfo({
           clase: claseNormalizada,
           confianza: certPct,
+          motivo: motivoIa,
           todas: predicciones
         });
 
@@ -2811,8 +2809,11 @@ export default function AulaVirtual({
                             <Sparkles size={10} className="text-emerald-600" />
                             <span>Tu Estado en Vivo:</span>
                             {modeloCargado && (
-                              <span className="text-[8px] bg-emerald-100 text-emerald-800 font-bold px-1.5 py-0.2 rounded-full border border-emerald-300">
-                                IA Activa
+                              <span
+                                title={iaPrediccionInfo?.motivo || "MediaPipe Face Landmarker 3D"}
+                                className="text-[8px] bg-emerald-100 text-emerald-800 font-bold px-1.5 py-0.2 rounded-full border border-emerald-300"
+                              >
+                                IA 3D Activa
                               </span>
                             )}
                           </span>
