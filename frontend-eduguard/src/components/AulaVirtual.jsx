@@ -2704,13 +2704,12 @@ export default function AulaVirtual({
                   </div>
                 )}
 
-                {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE (TU CÁMARA CON BIOMETRÍA EN VIVO) */}
-                <div className="w-full rounded-2xl bg-white border-2 border-indigo-400 hover:border-indigo-500 transition-all relative overflow-hidden shadow-sm flex flex-col justify-between p-3.5 group min-h-[260px]">
-                  
-                  {/* Visualización de Cámara Web Real del Usuario */}
-                  {camaraActiva ? (
-                    rol === "estudiante" && estadoCamara === "activa" && streamLocal ? (
-                      <>
+                {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE (VISTA LIMPIA SIN TAPAR EL ROSTRO) */}
+                <div className="w-full rounded-2xl bg-white border border-slate-200 hover:border-emerald-300 transition-all overflow-hidden shadow-sm flex flex-col group">
+                  {/* Contenedor de video 100% despejado */}
+                  <div className="relative w-full aspect-video bg-slate-950 overflow-hidden">
+                    {camaraActiva ? (
+                      rol === "estudiante" && estadoCamara === "activa" && streamLocal ? (
                         <video
                           ref={setVideoRef}
                           autoPlay
@@ -2718,187 +2717,130 @@ export default function AulaVirtual({
                           playsInline
                           className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
                         />
+                      ) : (() => {
+                        const streamEstudiante =
+                          (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
+                          streamVideoEstudiantes["_ultimo"] ||
+                          null;
 
-                        {/* Malla biométrica sutil sobre la cámara con detección facial IA */}
-                        {mostrarHUD && (() => {
-                          const st = obtenerDatosEstado(emocionActual);
+                        if (rol === "docente" && streamEstudiante) {
                           return (
-                            <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center">
-                              <div className="w-32 h-36 border-2 border-dashed border-indigo-400/60 rounded-3xl relative flex items-start justify-center p-1.5 shadow-sm">
-                                <span className="absolute -top-1.5 -left-1.5 w-3 h-3 border-t-2 border-l-2 border-indigo-500" />
-                                <span className="absolute -top-1.5 -right-1.5 w-3 h-3 border-t-2 border-r-2 border-indigo-500" />
-                                <span className="absolute -bottom-1.5 -left-1.5 w-3 h-3 border-b-2 border-l-2 border-indigo-500" />
-                                <span className="absolute -bottom-1.5 -right-1.5 w-3 h-3 border-b-2 border-r-2 border-indigo-500" />
-                                <div className="bg-slate-900/90 text-white px-2 py-0.5 rounded-full text-[9px] font-mono font-bold flex items-center gap-1 shadow-md border border-white/20">
-                                  <span>{st.emoji}</span>
-                                  <span>{st.nombre.toUpperCase()} {scoreAtencion}%</span>
-                                </div>
-                              </div>
-                              <div className="mt-2 bg-slate-900/85 backdrop-blur-xs text-white text-[8px] font-mono px-2 py-0.5 rounded-full border border-white/10 flex items-center gap-1 shadow-xs">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                <span>IA: {latenciaMs}ms • 96x96 MobileNet</span>
-                              </div>
-                            </div>
-                          );
-                        })()}
-                      </>
-                    ) : (() => {
-                      const streamEstudiante =
-                        (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
-                        streamVideoEstudiantes["_ultimo"] ||
-                        null;
-
-                      if (rol === "docente" && streamEstudiante) {
-                        return (
-                          <div className="absolute inset-0 bg-slate-950 relative overflow-hidden flex items-center justify-center">
                             <img
                               src={streamEstudiante}
                               alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
                               className="w-full h-full object-cover select-none"
                             />
-                            <div className="absolute top-2.5 left-2.5 z-20 bg-indigo-600/95 text-white font-mono font-bold text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md border border-white/20">
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                              <span>ALUMNO EN VIVO</span>
+                          );
+                        }
+
+                        return (
+                          <div className="absolute inset-0 bg-gradient-to-br from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center text-center p-3">
+                            <div className="relative mb-2">
+                              <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-md shadow-indigo-500/20">
+                                {rol === "docente"
+                                  ? inicialesEstudianteMuestra
+                                  : (usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES")}
+                              </div>
+                              <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white animate-pulse" />
                             </div>
-                            <div className="absolute inset-0 bg-gradient-to-t from-slate-900/60 via-transparent to-transparent pointer-events-none" />
+                            <span className="text-xs font-bold text-slate-900 truncate max-w-[200px]">
+                              {rol === "docente"
+                                ? (alumnoMuestra?.nombre || "Esperando estudiantes...")
+                                : nombreEstudianteActivo}
+                            </span>
+                            {rol === "estudiante" && (
+                              <button
+                                onClick={() => iniciarCamara()}
+                                className="mt-2 text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-300 flex items-center gap-1 transition-all cursor-pointer shadow-xs active:scale-95"
+                              >
+                                <Camera size={11} />
+                                <span>Encender Cámara</span>
+                              </button>
+                            )}
                           </div>
                         );
-                      }
+                      })()
+                    ) : (
+                      <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs gap-1.5">
+                        <VideoOff size={26} className="text-slate-400" />
+                        <span>{rol === "docente" ? "Cámara del alumno apagada" : "Tu cámara está apagada"}</span>
+                      </div>
+                    )}
 
-                      return (
-                        /* FEED ASISTIDO BIOMÉTRICO (CUANDO LA WEBCAM FÍSICA NO ESTÁ DISPONIBLE O PERMISOS) */
-                        <div className="absolute inset-0 bg-gradient-to-br from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center text-center p-3">
-                          <div className="relative mb-2">
-                            <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-xl shadow-md shadow-indigo-500/20">
-                              {rol === "docente"
-                                ? inicialesEstudianteMuestra
-                                : (usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES")}
-                            </div>
-                            <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white animate-pulse" />
-                            <span className="absolute -bottom-1 -right-1 px-1.5 py-0.2 bg-white rounded-md text-[10px] font-bold border border-slate-200 shadow-xs">
-                              {obtenerDatosEstado(rol === "docente" ? (alumnoMuestra?.emocion || "Atento") : emocionActual).emoji}
-                            </span>
-                          </div>
-
-                          <span className="text-xs font-bold text-slate-900 truncate max-w-[200px]">
-                            {rol === "docente"
-                              ? (alumnoMuestra?.nombre || "Esperando estudiantes...")
-                              : nombreEstudianteActivo}
-                          </span>
-
-                          <span className="text-[10px] text-indigo-700 mt-1 flex items-center gap-1 font-semibold">
-                            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-ping" />
-                            {rol === "docente"
-                              ? (alumnoMuestra ? "Alumno Sincronizado en Vivo" : "Esperando conexión de alumnos")
-                              : "Cámara Asistida Activa"}
-                          </span>
-
-                          {rol === "estudiante" && (
-                            <button
-                              onClick={() => iniciarCamara()}
-                              className="mt-2 text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-300 flex items-center gap-1 transition-all cursor-pointer shadow-xs active:scale-95"
-                            >
-                              <Camera size={11} />
-                              <span>Encender Cámara</span>
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })()
-                  ) : (
-                    <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs gap-1.5">
-                      <VideoOff size={28} className="text-slate-400" />
-                      <span>{rol === "docente" ? "Cámara del alumno apagada" : "Tu cámara está apagada"}</span>
-                    </div>
-                  )}
-
-                  {/* Header sobre video del estudiante con estado detallado */}
-                  <div className="relative z-10 flex justify-between items-center text-[10px]">
-                    <span className="hidden md:inline-block bg-white/95 backdrop-blur-md text-indigo-700 px-2 py-0.5 rounded-lg border border-indigo-200 font-bold shadow-xs">
-                      {rol === "docente" ? "ALUMNO EN VIVO (MUESTRA)" : "TU CÁMARA (ESTUDIANTE)"}
-                    </span>
+                    {/* Badge único y discreto en esquina superior derecha (sin tapar el rostro) */}
                     {(() => {
                       const st = obtenerDatosEstado(rol === "docente" ? (alumnoMuestra?.emocion || "Atento") : emocionActual);
                       return (
-                        <span className={`badge-pill text-[10px] font-bold border ml-auto md:ml-0 ${st.badge}`}>
+                        <span className={`absolute top-2.5 right-2.5 z-10 badge-pill text-[10px] font-bold border shadow-sm backdrop-blur-md ${st.badge}`}>
                           {st.emoji} {st.nombre} • {rol === "docente" ? (alumnoMuestra?.atencion || 95) : scoreAtencion}%
                         </span>
                       );
                     })()}
-                  </div>
 
-                  {/* Footer sobre video del estudiante con estado de biometría y selector interactivo */}
-                  <div className="relative z-10 flex flex-col gap-1.5 mt-auto pt-2">
-                    <div className="hidden md:flex justify-between items-center bg-white/95 backdrop-blur-md px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs shadow-xs">
-                      <span className="font-bold text-slate-900 truncate max-w-[140px]">
-                        {rol === "docente" ? (alumnoMuestra?.nombre || "Esperando estudiantes...") : `${nombreEstudianteActivo} (Tú)`}
+                    {/* Nombre sutil sobre degradado inferior mínimo (nunca tapa la cara) */}
+                    <div className="absolute inset-x-0 bottom-0 z-10 px-2.5 py-1.5 bg-gradient-to-t from-black/65 via-black/25 to-transparent flex items-center justify-between pointer-events-none">
+                      <span className="text-[11px] font-semibold text-white truncate max-w-[75%] drop-shadow-xs">
+                        {rol === "docente"
+                          ? (alumnoMuestra?.nombre || "Esperando estudiantes...")
+                          : `${nombreEstudianteActivo} (Tú)`}
                       </span>
-                      {(() => {
-                        const st = obtenerDatosEstado(rol === "docente" ? (alumnoMuestra?.emocion || "Atento") : emocionActual);
-                        return (
-                          <span className={`text-[10px] font-bold flex items-center gap-1 ${st.colorTexto}`}>
-                            <span className={`w-1.5 h-1.5 rounded-full ${st.dot} animate-pulse`} />
-                            {st.emoji} {st.nombre.toUpperCase()}
-                          </span>
-                        );
-                      })()}
+                      {rol === "docente" && (
+                        <span className="text-[9px] font-bold text-emerald-300 uppercase tracking-wider">
+                          En vivo
+                        </span>
+                      )}
                     </div>
-
-                    {/* SELECTOR INTERACTIVO DE ESTADO SOLO EN EL PANEL DEL ESTUDIANTE */}
-                    {rol === "estudiante" && (
-                      <div className="bg-white/95 backdrop-blur-md px-2 py-1.5 rounded-xl border border-slate-200 shadow-xs">
-                        <div className="hidden md:flex text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1 items-center justify-between">
-                          <span className="flex items-center gap-1 text-slate-700">
-                            <Sparkles size={10} className="text-emerald-600" />
-                            <span>Tu Estado en Vivo:</span>
-                            {modeloCargado && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  modeloIaRef.current?.resetCalibration?.();
-                                }}
-                                title={iaPrediccionInfo?.motivo ? `${iaPrediccionInfo.motivo} • Clic para recalibrar rostro neutro` : "Clic para recalibrar rostro neutro"}
-                                className="text-[8px] bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold px-1.5 py-0.2 rounded-full border border-emerald-300 cursor-pointer transition-colors"
-                              >
-                                {iaPrediccionInfo?.motivo || "IA 3D Activa"}
-                              </button>
-                            )}
-                          </span>
-                          <span className="text-[9px] font-mono text-emerald-700 font-bold">
-                            {scoreAtencion}% atención
-                            {iaPrediccionInfo?.confianza ? ` (${iaPrediccionInfo.confianza}%)` : ""}
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-4 gap-1">
-                          {[
-                            { id: "Atento", label: "Atento", emoji: "🎯" },
-                            { id: "Distraído", label: "Distraído", emoji: "📱" },
-                            { id: "Triste", label: "Triste", emoji: "😢" },
-                            { id: "Alegre", label: "Alegre", emoji: "😊" }
-                          ].map((st) => (
-                            <button
-                              key={st.id}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                cambiarEstadoManual(st.id);
-                              }}
-                              className={`py-1 px-0.5 rounded-lg text-[9px] font-bold flex items-center justify-center gap-0.5 transition-all cursor-pointer border ${
-                                emocionActual === st.id
-                                  ? "bg-slate-900 text-white border-slate-900 shadow-xs font-black scale-[1.02]"
-                                  : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 hover:border-slate-300"
-                              }`}
-                              title={`Marcar estado: ${st.label}`}
-                            >
-                              <span>{st.emoji}</span>
-                              <span className="truncate">{st.label}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                   </div>
+
+                  {/* Barra inferior FUERA del video (solo estudiante) para estado y control rápido */}
+                  {rol === "estudiante" && (
+                    <div className="px-2.5 py-2 bg-white border-t border-slate-100 flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-slate-500 font-medium truncate">
+                          {iaPrediccionInfo?.motivo || "Detección facial activa"}
+                        </span>
+                        {modeloCargado && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              modeloIaRef.current?.resetCalibration?.();
+                            }}
+                            title="Recalibrar postura y rostro neutro"
+                            className="shrink-0 text-[9px] text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 font-semibold px-2 py-0.5 rounded-full border border-emerald-200 cursor-pointer transition-colors"
+                          >
+                            Recalibrar
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-4 gap-1">
+                        {[
+                          { id: "Atento", label: "Atento", emoji: "🎯" },
+                          { id: "Distraído", label: "Distraído", emoji: "📱" },
+                          { id: "Triste", label: "Triste", emoji: "😢" },
+                          { id: "Alegre", label: "Alegre", emoji: "😊" }
+                        ].map((st) => (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              cambiarEstadoManual(st.id);
+                            }}
+                            className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
+                              emocionActual === st.id
+                                ? "bg-slate-900 text-white border-slate-900 shadow-xs"
+                                : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900"
+                            }`}
+                            title={`Marcar estado: ${st.label}`}
+                          >
+                            <span>{st.emoji}</span>
+                            <span className="truncate">{st.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* 3. NAVEGACIÓN LIMPIA POR PESTAÑAS EN MÓVIL (< md) */}
