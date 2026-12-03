@@ -597,65 +597,21 @@ As_mín = (0.7 · √f'c / fy) · bw · d
     }, 3000);
   };
 
-  const listaModulos = esDocente
-    ? ["Asistente de Cátedra", "Autodesk Revit 2026", "AutoCAD Civil 3D", "S10 Costos"]
-    : ["Autodesk Revit 2026", "AutoCAD Civil 3D", "S10 Costos", "Normativa RNE"];
-
   const sugerenciasActivas =
     SUGERENCIAS_POR_MODULO[softwareActivo] ||
     SUGERENCIAS_POR_MODULO[esDocente ? "Asistente de Cátedra" : "Autodesk Revit 2026"];
 
   return (
     <div className="card-obsidian flex flex-col h-full shadow-lg overflow-hidden border border-slate-200 bg-white">
-      {/* 1. Header contextual según Rol */}
-      <div className="px-4 sm:px-5 py-3 bg-white border-b border-slate-200 flex flex-col gap-2 shrink-0">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center shadow-md shadow-emerald-600/20 font-bold shrink-0">
-              {esDocente ? <Sparkles size={18} /> : <GraduationCap size={19} />}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm font-bold text-slate-900 leading-tight truncate">
-                  {esDocente ? "Asistente de Cátedra IA" : "Asesor Académico en Vivo"}
-                </h3>
-                <span className="badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  RAG RNE
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 truncate flex items-center gap-1.5">
-                <span>
-                  {esDocente
-                    ? "Estrategias pedagógicas, preguntas detonadoras y normativa"
-                    : "Guía socrática paso a paso • RNE, DG-2018, CAPECO y BIM"}
-                </span>
-                {historialCargado && (
-                  <span className="hidden sm:inline-flex items-center gap-0.5 text-[10px] text-emerald-700 font-semibold">
-                    <Database size={10} /> Memoria activa
-                  </span>
-                )}
-              </p>
-            </div>
+      {/* 1. Header limpio según Rol */}
+      <div className="px-4 py-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center shadow-sm font-bold shrink-0">
+            {esDocente ? <Sparkles size={16} /> : <GraduationCap size={17} />}
           </div>
-        </div>
-
-        {/* Selector rápido de especialidad / software */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {listaModulos.map((mod) => (
-            <button
-              key={mod}
-              type="button"
-              onClick={() => setSoftwareActivo(mod)}
-              className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer border ${
-                softwareActivo === mod
-                  ? "bg-slate-900 text-white border-slate-900 shadow-2xs"
-                  : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900"
-              }`}
-            >
-              {mod}
-            </button>
-          ))}
+          <h3 className="text-sm font-bold text-slate-900 leading-tight truncate">
+            {esDocente ? "Asistente de Cátedra IA" : "Asesor Académico en Vivo"}
+          </h3>
         </div>
       </div>
 
@@ -688,7 +644,7 @@ As_mín = (0.7 · √f'c / fy) · bw · d
                 }`}
               >
                 <div
-                  className={`flex items-center justify-between text-[11px] pb-1.5 mb-2 border-b ${
+                  className={`flex items-center justify-between gap-3 text-[11px] pb-1.5 mb-2 border-b ${
                     esUsuario ? "text-emerald-100 border-white/20" : "text-slate-400 border-slate-100"
                   }`}
                 >
