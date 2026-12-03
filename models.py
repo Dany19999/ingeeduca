@@ -161,6 +161,7 @@ class ConsultaChat(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     usuario_id = Column(Integer, ForeignKey("usuarios.id", ondelete="SET NULL"), nullable=True, index=True)
     usuario_email = Column(String(150), nullable=True, index=True)
+    room_id = Column(String(100), nullable=True, index=True, default="general")
     rol = Column(String(50), nullable=True)
     tema = Column(String(255), nullable=True)
     software = Column(String(100), nullable=True)

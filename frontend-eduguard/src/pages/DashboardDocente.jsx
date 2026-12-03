@@ -93,6 +93,35 @@ export default function DashboardDocente({
     });
   };
 
+  const publicarTextoEnChatAulaDocente = (texto) => {
+    const limpio = String(texto || "").trim();
+    if (!limpio) return;
+    const roomTarget = clasesActivas?.[0]?.id || "AULA-101";
+    const horaStr = new Date().toLocaleTimeString("es-PE", { hour: "2-digit", minute: "2-digit", hour12: false });
+    const nuevoMsg = {
+      id: `doc-ia-${Date.now()}`,
+      remitente: usuarioActivo?.nombre || "Docente Titular",
+      correo: usuarioActivo?.correo || usuarioActivo?.email || "docente@ingeeduca.edu.pe",
+      rol: "docente",
+      texto: limpio,
+      hora: horaStr,
+      timestamp: Date.now()
+    };
+    handleEnviarMensajeDocente(nuevoMsg);
+    if (wsAulaDocenteRef.current && wsAulaDocenteRef.current.readyState === WebSocket.OPEN) {
+      wsAulaDocenteRef.current.send(JSON.stringify({ tipo: "chat_mensaje", aula_id: roomTarget, mensaje: nuevoMsg }));
+    }
+    if (wsAlertasRef.current && wsAlertasRef.current.readyState === WebSocket.OPEN) {
+      wsAlertasRef.current.send(JSON.stringify({ tipo: "chat_mensaje", aula_id: "AULA-101", mensaje: nuevoMsg }));
+    }
+    fetch(`${API_URL}/api/salas/${roomTarget}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(nuevoMsg)
+    }).catch(() => {});
+    mostrarToast("💬 Mensaje publicado en el Chat en Vivo del aula");
+  };
+
   // Estados para Matriz de Alumnos (Padrón Académico General)
   const [matrizEstudiantes, setMatrizEstudiantes] = useState([]);
   const [cargandoMatriz, setCargandoMatriz] = useState(false);
@@ -173,6 +202,8 @@ export default function DashboardDocente({
   // Estados y Sockets para Distribución de Alertas en Tiempo Real
   const [alertasEnVivo, setAlertasEnVivo] = useState([]);
   const [estadoIntervencion, setEstadoIntervencion] = useState({});
+  const [estrategiaIaModal, setEstrategiaIaModal] = useState(null);
+  const [cargandoEstrategiaIa, setCargandoEstrategiaIa] = useState(false);
   const wsAlertasRef = useRef(null);
   const reconnectWsRef = useRef(null);
 
@@ -291,13 +322,54 @@ export default function DashboardDocente({
     };
   }, []);
 
-  const handleIntervenirEstudiante = async (est, motivoForzado = null) => {
+  const abrirIntervencionIA = async (est) => {
+    if (!est) return;
+    setModalIntervencion(est);
+    setEstrategiaIaModal(null);
+    setCargandoEstrategiaIa(true);
+
+    const nombreEst = est.nombre || "Estudiante";
+    const alertasEst = alertasEnVivo.filter(
+      (a) => (a.estudiante || "").toLowerCase() === nombreEst.toLowerCase()
+    ).length;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 14000);
+      const res = await fetch(`${API_URL}/api/agente/intervencion-ia`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          estudiante_nombre: nombreEst,
+          estudiante_id: est.id || est.db_id || null,
+          room_id: clasesActivas?.[0]?.id || "AULA-101",
+          emocion: est.emocion || "Distraído",
+          atencion_pct: Number(est.atencion) || 65,
+          alertas_fatiga: alertasEst,
+          software_activo: est.softwareActivo || softwareTransmitido || "Autodesk Revit 2026",
+          tema_clase: clasesActivas?.[0]?.nombre || "Modelado Estructural con Revit 2026"
+        })
+      });
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        const data = await res.json();
+        setEstrategiaIaModal(data);
+      }
+    } catch {
+      // Silencioso: el modal ofrece también los botones rápidos locales
+    } finally {
+      setCargandoEstrategiaIa(false);
+    }
+  };
+
+  const handleIntervenirEstudiante = async (est, motivoForzado = null, estrategiaIa = null) => {
     if (!est) return;
     const stKey = est.nombre || String(est.id || est.db_id || "estudiante");
     const em = (est.emocion || "").toUpperCase();
     const at = Number(est.atencion) || 80;
 
-    let motivo = motivoForzado;
+    let motivo = motivoForzado || estrategiaIa?.motivo || null;
     if (!motivo) {
       if (em.includes("FATIGA") || em.includes("TRISTE") || at < 50) {
         motivo = "fatiga";
@@ -312,40 +384,41 @@ export default function DashboardDocente({
     const swActivo = (est.softwareActivo || "").toLowerCase();
     const esS10 = swActivo.includes("s10") || swActivo.includes("costo") || swActivo.includes("presupuesto") || swActivo.includes("metrado");
 
-    let titulo = "💡 Pausa Activa de Aprendizaje";
-    let mensaje = "El docente ha iniciado una pausa guiada con IA para reforzar tu concentración.";
-    let preguntaRapida = null;
+    let titulo = estrategiaIa?.titulo || "💡 Pausa Activa de Aprendizaje";
+    let mensaje = estrategiaIa?.estrategia_docente || "El docente ha iniciado una pausa guiada con IA para reforzar tu concentración.";
+    let preguntaRapida = estrategiaIa?.pregunta_detonadora || null;
 
-    if (motivo === "fatiga") {
-      titulo = "💡 Pausa Activa • Respiro de Obra y Modelado";
-      mensaje = "Modelar estructuras y metrar partidas requiere alta concentración visual. Aplica la regla 20-20-20: aparta la mirada de los planos por 15 segundos.";
-    } else if (motivo === "distraccion") {
-      if (esS10) {
-        titulo = "💡 Micro-Desafío Técnico • Costos y Metrados (S10)";
-        mensaje = "Activación rápida de conceptos de metrados oficiales en edificaciones.";
-        preguntaRapida = {
-          enunciado: "¿En qué unidad de medida oficial se metra el encofrado y desencofrado en edificaciones?",
-          opciones: ["Metro cuadrado (m²)", "Metro cúbico (m³)", "Metro lineal (m)"],
-          correcta: 0
-        };
+    if (!estrategiaIa) {
+      if (motivo === "fatiga") {
+        titulo = "💡 Pausa Activa • Respiro de Obra y Modelado";
+        mensaje = "Modelar estructuras y metrar partidas requiere alta concentración visual. Aplica la regla 20-20-20: aparta la mirada de los planos por 15 segundos.";
+      } else if (motivo === "distraccion") {
+        if (esS10) {
+          titulo = "💡 Micro-Desafío Técnico • Costos y Metrados (S10)";
+          mensaje = "Activación rápida de conceptos de metrados oficiales en edificaciones.";
+          preguntaRapida = {
+            enunciado: "¿En qué unidad de medida oficial se metra el encofrado y desencofrado en edificaciones?",
+            opciones: ["Metro cuadrado (m²)", "Metro cúbico (m³)", "Metro lineal (m)"],
+            correcta: 0
+          };
+        } else {
+          titulo = "💡 Micro-Desafío Técnico • Concreto Armado (Norma E.060)";
+          mensaje = "Activación rápida de criterios de recubrimiento estructural en Revit.";
+          preguntaRapida = {
+            enunciado: "¿Cuál es el recubrimiento libre mínimo para vigas y columnas peraltadas no expuestas a la intemperie?",
+            opciones: ["4.0 cm", "2.5 cm", "7.5 cm"],
+            correcta: 0
+          };
+        }
       } else {
-        titulo = "💡 Micro-Desafío Técnico • Concreto Armado (Norma E.060)";
-        mensaje = "Activación rápida de criterios de recubrimiento estructural en Revit.";
+        titulo = "💡 Resumen Normativo • Sismorresistencia E.030";
+        mensaje = "Resumen de diseño sismorresistente: El cortante basal V = (Z·U·C·S / R)·P considera el factor de zona Z (0.45 en Zona 4 / Lima), factor de suelo S y amplificación sísmica C aplicable al proyecto en pantalla.";
         preguntaRapida = {
-          enunciado: "¿Cuál es el recubrimiento libre mínimo para vigas y columnas peraltadas no expuestas a la intemperie?",
-          opciones: ["4.0 cm", "2.5 cm", "7.5 cm"],
+          enunciado: "¿Cuál es el factor de aceleración sísmica (Z) para Lima y la Costa central (Zona 4) según la Norma E.030?",
+          opciones: ["Z = 0.45", "Z = 0.35", "Z = 0.25"],
           correcta: 0
         };
       }
-    } else {
-      // REFUERZO
-      titulo = "💡 Resumen Normativo • Sismorresistencia E.030";
-      mensaje = "Resumen de diseño sismorresistente: El cortante basal V = (Z·U·C·S / R)·P considera el factor de zona Z (0.45 en Zona 4 / Lima), factor de suelo S y amplificación sísmica C aplicable al proyecto en pantalla.";
-      preguntaRapida = {
-        enunciado: "¿Cuál es el factor de aceleración sísmica (Z) para Lima y la Costa central (Zona 4) según la Norma E.030?",
-        opciones: ["Z = 0.45", "Z = 0.35", "Z = 0.25"],
-        correcta: 0
-      };
     }
 
     setEstadoIntervencion((prev) => ({ ...prev, [stKey]: "enviando" }));
@@ -2393,9 +2466,9 @@ export default function DashboardDocente({
                               </span>
                             ) : (
                               <button
-                                onClick={() => handleIntervenirEstudiante(est)}
+                                onClick={() => abrirIntervencionIA(est)}
                                 className="w-full py-1.5 px-2 rounded-xl text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-2xs active:scale-98"
-                                title="Emitir pausa activa de IA a este estudiante"
+                                title="Analizar estado del estudiante y generar micro-estrategia con IA"
                               >
                                 <Sparkles size={12} />
                                 <span>Intervenir con IA</span>
@@ -2596,8 +2669,12 @@ export default function DashboardDocente({
               <div className="h-[600px] border border-slate-200 rounded-2xl overflow-hidden bg-slate-50/50">
                 <ChatAgent
                   usuario={usuarioActivo}
+                  userId={usuarioActivo?.id || null}
+                  roomId={clasesActivas?.[0]?.id || "AULA-101"}
                   rol="docente"
-                  temaClase="Modelado BIM & Cátedra Universitaria"
+                  softwareInicial={softwareTransmitido}
+                  temaClase={clasesActivas?.[0]?.nombre || "Modelado BIM & Cátedra Universitaria"}
+                  onEnviarAlChatAula={publicarTextoEnChatAulaDocente}
                 />
               </div>
             </section>
@@ -2704,21 +2781,87 @@ export default function DashboardDocente({
               </button>
             </div>
 
-            {/* Diagnóstico de Acompañamiento */}
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
+            {/* Diagnóstico y Micro-Estrategia IA Personalizada */}
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="font-bold text-slate-700 flex items-center gap-1.5">
                   <Bot size={14} className="text-emerald-600" />
-                  Diagnóstico de Acompañamiento Académico:
+                  Diagnóstico IA en Tiempo Real:
                 </span>
                 <span className={`badge-pill ${getBadgeStyle(modalIntervencion.emocion)}`}>
-                  {modalIntervencion.emocion} ({modalIntervencion.atencion}%)
+                  {modalIntervencion.emocion || "Atento"} ({modalIntervencion.atencion ?? 80}%)
                 </span>
               </div>
-              <p className="text-slate-600 leading-relaxed">
-                El alumno presenta patrones de {modalIntervencion.emocion?.toLowerCase() || "atención fluctuante"} en{" "}
-                <strong className="text-slate-900">{modalIntervencion.softwareActivo || "Revit"}</strong>. Se recomienda enviar un refuerzo pedagógico directo a su interfaz.
-              </p>
+
+              {cargandoEstrategiaIa ? (
+                <div className="flex items-center gap-2 py-2 text-emerald-700 font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                  <span>Analizando telemetría del alumno y normativa RNE...</span>
+                </div>
+              ) : estrategiaIaModal ? (
+                <div className="space-y-2.5">
+                  <div className="text-[11px] text-slate-600 leading-relaxed">
+                    {estrategiaIaModal.diagnostico}
+                  </div>
+                  <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider">
+                        Micro-Estrategia Pedagógica IA
+                      </span>
+                      {estrategiaIaModal.norma_referencia && (
+                        <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-white text-emerald-800 border border-emerald-200">
+                          {estrategiaIaModal.norma_referencia}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-slate-800 font-medium leading-relaxed">
+                      {estrategiaIaModal.estrategia_docente}
+                    </p>
+                  </div>
+
+                  {estrategiaIaModal.pregunta_detonadora?.enunciado && (
+                    <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
+                      <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Pregunta Detonadora Sugerida
+                      </div>
+                      <p className="text-slate-800 font-semibold">
+                        {estrategiaIaModal.pregunta_detonadora.enunciado}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Acciones 1-Clic con la Estrategia Generada por IA */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleIntervenirEstudiante(modalIntervencion, estrategiaIaModal.motivo, estrategiaIaModal);
+                        setModalIntervencion(null);
+                      }}
+                      className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow-xs cursor-pointer transition-all"
+                    >
+                      <Sparkles size={13} />
+                      <span>Enviar Directo al Alumno</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        publicarTextoEnChatAulaDocente(estrategiaIaModal.mensaje_chat_aula);
+                        setModalIntervencion(null);
+                      }}
+                      className="py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow-xs cursor-pointer transition-all"
+                    >
+                      <Send size={13} />
+                      <span>Publicar en Chat del Aula</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-slate-600 leading-relaxed">
+                  El alumno presenta patrones de {modalIntervencion.emocion?.toLowerCase() || "atención fluctuante"} en{" "}
+                  <strong className="text-slate-900">{modalIntervencion.softwareActivo || "Revit"}</strong>. Selecciona una acción de refuerzo directo:
+                </p>
+              )}
             </div>
 
             {/* Opciones de Acción */}

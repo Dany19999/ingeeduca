@@ -3772,8 +3772,32 @@ export default function AulaVirtual({
               {panelLateral === "chat-gemini" && (
                 <ChatAgent
                   rol={rol}
+                  roomId={aulaId}
+                  userId={usuario?.id || null}
+                  softwareInicial={clase?.software || null}
                   temaClase={clase?.nombre || "Modelado BIM & Revit"}
-                  usuario={usuario?.correo || usuario?.nombre || "participante@ingeeduca.pe"}
+                  usuario={usuario?.correo || usuario?.email || usuario?.nombre || "participante@ingeeduca.pe"}
+                  onEnviarAlChatAula={rol === "docente" ? (textoIa) => {
+                    const horaStr = new Date().toLocaleTimeString("es-PE", { hour: "2-digit", minute: "2-digit", hour12: false });
+                    const nuevoMsg = {
+                      id: `ia-doc-${Date.now()}`,
+                      remitente: usuario?.nombre || "Docente Titular",
+                      correo: usuario?.correo || usuario?.email || "docente@ingeeduca.edu.pe",
+                      rol: "docente",
+                      texto: textoIa,
+                      hora: horaStr,
+                      timestamp: Date.now()
+                    };
+                    handleEnviarMensajeChat(nuevoMsg);
+                    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                      wsRef.current.send(JSON.stringify({ tipo: "chat_mensaje", aula_id: aulaId, mensaje: nuevoMsg }));
+                    }
+                    fetch(`${API_URL}/api/salas/${aulaId}/chat`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(nuevoMsg)
+                    }).catch(() => {});
+                  } : null}
                 />
               )}
 

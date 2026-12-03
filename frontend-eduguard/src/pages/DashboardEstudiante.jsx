@@ -1,4 +1,5 @@
-import React, { useState, lazy, Suspense } from "react";
+import React, { useState, useEffect, useCallback, lazy, Suspense } from "react";
+import { API_URL } from "../config/api.js";
 import {
   Compass,
   FileText,
@@ -31,6 +32,29 @@ export default function DashboardEstudiante({
   const [claseSeleccionada, setClaseSeleccionada] = useState(null);
   const [normaActiva, setNormaActiva] = useState("E.060");
   const [sidebarMovilAbierto, setSidebarMovilAbierto] = useState(false);
+  const [consultasTutorCount, setConsultasTutorCount] = useState(0);
+
+  const cargarEstadisticasTutor = useCallback(async () => {
+    try {
+      const params = new URLSearchParams();
+      if (usuarioActivo?.id) params.set("user_id", String(usuarioActivo.id));
+      const correo = usuarioActivo?.correo || usuarioActivo?.email || "";
+      if (correo) params.set("usuario", correo);
+      const res = await fetch(`${API_URL}/api/agente/estadisticas?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (typeof data?.total_consultas === "number") {
+          setConsultasTutorCount(data.total_consultas);
+        }
+      }
+    } catch {
+      // Silencioso si la red está iniciando
+    }
+  }, [usuarioActivo]);
+
+  useEffect(() => {
+    cargarEstadisticasTutor();
+  }, [cargarEstadisticasTutor, claseSeleccionada]);
 
   const obtenerDatosEstado = (emocion) => {
     const emo = (emocion || "").toUpperCase();
@@ -805,7 +829,7 @@ export default function DashboardEstudiante({
                     </div>
                     <div className="flex justify-between text-[11px] text-slate-500 pt-1 font-medium">
                       <span>Sesiones completadas: 12</span>
-                      <span>Consultas al tutor: 18</span>
+                      <span>Consultas al tutor: {consultasTutorCount}</span>
                     </div>
                   </div>
                 </div>
@@ -1002,8 +1026,8 @@ export default function DashboardEstudiante({
                   </div>
                   <div className="p-4 rounded-xl bg-white border border-slate-200 shadow-2xs">
                     <div className="text-[10px] text-slate-400 font-bold uppercase">Dudas Resueltas IA</div>
-                    <div className="text-2xl font-black text-cyan-800 mt-1">42</div>
-                    <div className="text-[11px] text-cyan-800 font-bold mt-1">Gemini Flash</div>
+                    <div className="text-2xl font-black text-cyan-800 mt-1">{consultasTutorCount}</div>
+                    <div className="text-[11px] text-cyan-800 font-bold mt-1">PostgreSQL • RAG RNE</div>
                   </div>
                 </div>
               </div>

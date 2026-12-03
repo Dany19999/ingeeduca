@@ -11,7 +11,7 @@ Incluye autenticación Bcrypt y generación de tokens JWT (HS256).
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Generator
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, Session
 import bcrypt
 import jwt
@@ -150,6 +150,12 @@ def inicializar_base_datos():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
+        # Migración segura e idempotente para asegurar columna room_id en consultas_chat existentes
+        try:
+            db.execute(text("ALTER TABLE consultas_chat ADD COLUMN IF NOT EXISTS room_id VARCHAR(100) DEFAULT 'general'"))
+            db.commit()
+        except Exception:
+            db.rollback()
         # 1. Semilla Docente
         docente = db.query(Usuario).filter(Usuario.email == "docente@ingeeduca.edu.pe").first()
         if not docente:

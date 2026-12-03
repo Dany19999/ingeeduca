@@ -32,6 +32,14 @@ from database import (
     ahora_utc
 )
 from monitoreo_db import construir_dashboard
+from rag_ingeduca import (
+    detectar_especialidad,
+    recuperar_contexto_rag,
+    construir_system_prompt,
+    generar_fallback_rag,
+    obtener_sugerencias_contextuales,
+)
+from sqlalchemy import or_
 
 app = FastAPI(
     title="INGEDUCA - Campus Virtual & Tutoría Pedagógica",
@@ -85,9 +93,15 @@ _cargar_env_local()
 Base.metadata.create_all(bind=engine)
 inicializar_base_datos()
 
-# Clave API oficial de Google AI Studio y Modelo verificado ultra-rápido
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
+# Clave API oficial de Google AI Studio y Modelos vigentes con failover seguro
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+GEMINI_CANDIDATE_MODELS = list(dict.fromkeys([
+    GEMINI_MODEL,
+    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+]))
 
 # --------------------------------------------------------------------------
 # ESQUEMAS DE DATOS (PYDANTIC)
@@ -115,17 +129,32 @@ class AuthResponse(BaseModel):
     especialidad: Optional[str] = None
 class ChatRequest(BaseModel):
     mensaje: str
-    usuario: str = "participante@ingeeduca.pe"
+    usuario: Optional[str] = "participante@ingeeduca.pe"
+    user_id: Optional[int] = None
+    room_id: Optional[str] = "general"
     rol: str = "estudiante"
     tema_actual: str = "Modelado BIM & Revit / Costos S10 / Obras Civiles"
-    software: Optional[str] = "Revit"
+    software: Optional[str] = "Autodesk Revit 2026"
 
 class ChatResponse(BaseModel):
     respuesta: str
     sentimiento: str
     nivel_duda: str
     software_detectado: Optional[str] = None
+    normas_citadas: Optional[List[str]] = None
+    total_consultas: Optional[int] = None
+    origen: Optional[str] = "gemini"
     tiempo_ms: Optional[int] = None
+
+class IntervencionIARequest(BaseModel):
+    estudiante_nombre: str
+    estudiante_id: Optional[int] = None
+    room_id: Optional[str] = "AULA-101"
+    emocion: Optional[str] = "Distraído"
+    atencion_pct: Optional[float] = 60.0
+    alertas_fatiga: Optional[int] = 0
+    software_activo: Optional[str] = "Autodesk Revit 2026"
+    tema_clase: Optional[str] = "Modelado Estructural con Revit 2026"
 
 class EstudianteMonitoreo(BaseModel):
     id: int
@@ -1376,41 +1405,282 @@ def listar_matriz_alumnos(db: Session = Depends(get_db)):
         
     return resultado
 
-@app.get("/api/agente/sugerencias")
-def sugerencias_preguntas():
-    """Retorna sugerencias dinámicas de preguntas técnicas según el software."""
-    return [
-        {"texto": "¿Cómo configuro el recubrimiento para zapatas según la norma E.060 en Revit?", "categoria": "Revit"},
-        {"texto": "¿Cómo calculo el flete terrestre y el costo hora-hombre en S10?", "categoria": "S10"},
-        {"texto": "¿Cuál es la cuantía mínima de acero y empalmes según el RNE?", "categoria": "Normativa"},
-        {"texto": "¿Cómo genero el reporte de interferencias entre estructuras e instalaciones?", "categoria": "BIM / Navisworks"}
-    ]
+def _resolver_usuario_consulta(db: Session, user_id: Optional[int], usuario_raw: Optional[str]) -> tuple[Optional[int], str]:
+    """Resuelve usuario_id y correo normalizado en PostgreSQL de forma defensiva."""
+    email_norm = ""
+    if usuario_raw:
+        email_norm = str(usuario_raw).strip().lower()
+    uid = user_id
 
-def _obtener_fallback_local(t_lower: str, software: str) -> str:
-    if "revit" in t_lower or "acero" in t_lower or "zapata" in t_lower or "columna" in t_lower or "revit" in software.lower():
-        return RESPUESTAS_OFFLINE["revit"]
-    elif "s10" in t_lower or "apu" in t_lower or "presupuesto" in t_lower or "s10" in software.lower():
-        return RESPUESTAS_OFFLINE["s10"]
+    try:
+        user_obj = None
+        if uid:
+            user_obj = db.query(Usuario).filter(Usuario.id == uid).first()
+        if not user_obj and email_norm:
+            if "@" in email_norm:
+                user_obj = db.query(Usuario).filter(Usuario.email == email_norm).first()
+            else:
+                user_obj = db.query(Usuario).filter(Usuario.nombre.ilike(f"%{email_norm}%")).first()
+        if user_obj:
+            return user_obj.id, user_obj.email.lower()
+    except Exception as err_u:
+        print(f"[Asesor IA User Lookup]: {err_u}")
+
+    return uid, email_norm or "participante@ingeeduca.pe"
+
+
+def _normalizar_room_id(room_id: Optional[str]) -> str:
+    rid = (room_id or "general").strip()
+    return rid if rid else "general"
+
+
+def _cargar_memoria_conversacional(
+    db: Session,
+    user_id: Optional[int],
+    usuario_email: str,
+    room_id: str,
+    max_mensajes: int = 6
+) -> tuple[List[dict], str]:
+    """
+    Recupera de PostgreSQL los últimos mensajes de la sesión del usuario en esta sala
+    (hasta `max_mensajes` mensajes = últimos 3 intercambios completos, o más si se requiere)
+    y los transforma a formato multi-turno oficial de Gemini.
+    """
+    filtros_usuario = []
+    if user_id:
+        filtros_usuario.append(ConsultaChat.usuario_id == user_id)
+    if usuario_email:
+        filtros_usuario.append(ConsultaChat.usuario_email == usuario_email)
+    if not filtros_usuario:
+        return [], ""
+
+    max_turnos = max(1, max_mensajes // 2)
+    try:
+        registros = (
+            db.query(ConsultaChat)
+            .filter(or_(*filtros_usuario))
+            .filter(or_(ConsultaChat.room_id == room_id, ConsultaChat.room_id.is_(None)))
+            .order_by(ConsultaChat.creado_en.desc())
+            .limit(max_turnos)
+            .all()
+        )
+    except Exception as err_mem:
+        print(f"[Asesor IA Memoria DB]: {err_mem}")
+        return [], ""
+
+    registros.reverse()
+    contents: List[dict] = []
+    resumen_partes: List[str] = []
+
+    for r in registros:
+        msg_u = (r.mensaje or "").strip()
+        msg_m = (r.respuesta or "").strip()
+        if msg_u:
+            contents.append({"role": "user", "parts": [{"text": msg_u}]})
+            resumen_partes.append(msg_u)
+        if msg_m:
+            # Recortar respuestas previas largas para mantener latencia ultrabaja
+            contents.append({"role": "model", "parts": [{"text": msg_m[:1200]}]})
+            resumen_partes.append(msg_m[:350])
+
+    return contents[-max_mensajes:], " ".join(resumen_partes)
+
+
+def _contar_consultas_usuario(db: Session, user_id: Optional[int], usuario_email: str) -> int:
+    filtros = []
+    if user_id:
+        filtros.append(ConsultaChat.usuario_id == user_id)
+    if usuario_email:
+        filtros.append(ConsultaChat.usuario_email == usuario_email)
+    if not filtros:
+        return 0
+    try:
+        return int(db.query(ConsultaChat).filter(or_(*filtros)).count())
+    except Exception:
+        return 0
+
+
+def _guardar_consulta_chat(
+    db: Session,
+    user_id: Optional[int],
+    usuario_email: str,
+    room_id: str,
+    rol: str,
+    tema: str,
+    software: str,
+    mensaje: str,
+    respuesta: str,
+    sentimiento: str,
+    nivel_duda: str,
+    origen: str,
+    tiempo_ms: int
+) -> int:
+    """Persiste la consulta y respuesta en PostgreSQL y devuelve el total acumulado del usuario."""
+    try:
+        nuevo = ConsultaChat(
+            usuario_id=user_id,
+            usuario_email=usuario_email,
+            room_id=room_id,
+            rol=(rol or "estudiante").strip().lower(),
+            tema=(tema or "")[:250],
+            software=(software or "General")[:100],
+            mensaje=mensaje,
+            respuesta=respuesta,
+            sentimiento=sentimiento,
+            nivel_duda=nivel_duda,
+            origen=origen,
+            tiempo_ms=tiempo_ms,
+            creado_en=ahora_utc()
+        )
+        db.add(nuevo)
+        db.commit()
+    except Exception as err_save:
+        db.rollback()
+        print(f"[Asesor IA Persistencia DB]: {err_save}")
+
+    return _contar_consultas_usuario(db, user_id, usuario_email)
+
+
+@app.get("/api/agente/sugerencias")
+def sugerencias_preguntas(
+    room_id: Optional[str] = None,
+    software: Optional[str] = None,
+    rol: str = "estudiante"
+):
+    """Retorna sugerencias contextuales por sala, software y rol (Estudiante o Docente)."""
+    mapa = obtener_sugerencias_contextuales(room_id=room_id, software=software, rol=rol)
+    especialidad = detectar_especialidad("", software_hint=software, room_id=room_id)
+    if (rol or "").strip().lower() == "docente":
+        clave_default = "Asistente de Cátedra"
     else:
-        return RESPUESTAS_OFFLINE["norma"]
+        clave_default = especialidad if especialidad in mapa else "Autodesk Revit 2026"
+    return {
+        "especialidad_activa": clave_default,
+        "sugerencias": mapa,
+        "lista": [{"texto": s, "categoria": clave_default} for s in mapa.get(clave_default, [])]
+    }
+
+
+@app.get("/api/agente/historial")
+def obtener_historial_agente(
+    user_id: Optional[int] = None,
+    usuario: Optional[str] = None,
+    room_id: str = "general",
+    limit: int = 12,
+    db: Session = Depends(get_db)
+):
+    """Recupera el historial persistido en PostgreSQL para una sala y usuario específicos."""
+    uid, email_norm = _resolver_usuario_consulta(db, user_id, usuario)
+    rid = _normalizar_room_id(room_id)
+    filtros = []
+    if uid:
+        filtros.append(ConsultaChat.usuario_id == uid)
+    if email_norm and email_norm != "participante@ingeeduca.pe":
+        filtros.append(ConsultaChat.usuario_email == email_norm)
+
+    if not filtros:
+        return {"room_id": rid, "total_consultas": 0, "mensajes": []}
+
+    registros = (
+        db.query(ConsultaChat)
+        .filter(or_(*filtros))
+        .filter(ConsultaChat.room_id == rid)
+        .order_by(ConsultaChat.creado_en.desc())
+        .limit(max(1, min(limit, 30)))
+        .all()
+    )
+    registros.reverse()
+
+    mensajes_out = []
+    for r in registros:
+        hora = r.creado_en.strftime("%H:%M") if r.creado_en else "Ahora"
+        mensajes_out.append({
+            "id": f"hist-u-{r.id}",
+            "autor": "usuario",
+            "texto": r.mensaje,
+            "timestamp": hora,
+            "software": r.software or "Autodesk Revit 2026"
+        })
+        mensajes_out.append({
+            "id": f"hist-b-{r.id}",
+            "autor": "bot",
+            "texto": r.respuesta,
+            "timestamp": hora,
+            "software": r.software or "Autodesk Revit 2026",
+            "origen": r.origen or "gemini"
+        })
+
+    total = _contar_consultas_usuario(db, uid, email_norm)
+    return {
+        "room_id": rid,
+        "total_consultas": total,
+        "mensajes": mensajes_out
+    }
+
+
+@app.get("/api/agente/estadisticas")
+def obtener_estadisticas_agente(
+    user_id: Optional[int] = None,
+    usuario: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Devuelve contadores reales de Consultas al tutor / Dudas resueltas IA desde PostgreSQL."""
+    uid, email_norm = _resolver_usuario_consulta(db, user_id, usuario)
+    filtros = []
+    if uid:
+        filtros.append(ConsultaChat.usuario_id == uid)
+    if email_norm and email_norm != "participante@ingeeduca.pe":
+        filtros.append(ConsultaChat.usuario_email == email_norm)
+
+    if not filtros:
+        return {"total_consultas": 0, "consultas_hoy": 0, "ultima_consulta": None}
+
+    q = db.query(ConsultaChat).filter(or_(*filtros))
+    total = int(q.count())
+    hoy_inicio = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    consultas_hoy = int(q.filter(ConsultaChat.creado_en >= hoy_inicio).count())
+    ultima = q.order_by(ConsultaChat.creado_en.desc()).first()
+
+    return {
+        "total_consultas": total,
+        "consultas_hoy": consultas_hoy,
+        "ultima_consulta": ultima.creado_en.isoformat() if ultima and ultima.creado_en else None
+    }
+
 
 @app.post("/api/agente/chat", response_model=ChatResponse)
-async def chat_con_gemini(request: ChatRequest):
+async def chat_con_gemini(request: ChatRequest, db: Session = Depends(get_db)):
+    t_inicio = time.perf_counter()
     texto = request.mensaje.strip()
     if not texto:
         raise HTTPException(status_code=400, detail="El mensaje no puede estar vacío")
 
-    # Detección de software
-    software_detectado = "General"
-    t_lower = texto.lower()
-    if any(k in t_lower for k in ["revit", "bim", "zapata", "columna", "fierro", "acero", "armadura"]):
-        software_detectado = "Autodesk Revit"
-    elif any(k in t_lower for k in ["s10", "apu", "presupuesto", "rendimiento", "capeco", "metrado"]):
-        software_detectado = "S10 Costos"
-    elif any(k in t_lower for k in ["norma", "rne", "e.060", "e.030", "g.050", "sismo"]):
-        software_detectado = "Normativa RNE"
+    uid, email_norm = _resolver_usuario_consulta(db, request.user_id, request.usuario)
+    rid = _normalizar_room_id(request.room_id)
+    rol_norm = (request.rol or "estudiante").strip().lower()
 
-    # Clasificación pedagógica constructiva (no robótica)
+    # 1. Cargar memoria conversacional (últimos 6 mensajes en PostgreSQL para esta sala)
+    historial_contents, historial_texto = _cargar_memoria_conversacional(db, uid, email_norm, rid, max_mensajes=6)
+
+    # 2. Detección de especialidad + Retrieval RAG normativo peruano
+    software_detectado = detectar_especialidad(texto, software_hint=request.software, room_id=rid)
+    docs_rag = recuperar_contexto_rag(
+        consulta=texto,
+        software=software_detectado,
+        room_id=rid,
+        historial_texto=historial_texto,
+        top_k=3
+    )
+    normas_citadas = [d["norma"] for d in docs_rag]
+    system_prompt = construir_system_prompt(
+        rol=rol_norm,
+        software=software_detectado,
+        tema_actual=request.tema_actual,
+        room_id=rid,
+        docs_rag=docs_rag
+    )
+
+    t_lower = texto.lower()
     palabras_duda = ["error", "falla", "no puedo", "no entiendo", "se traba", "no me sale", "ayuda", "duda"]
     if any(p in t_lower for p in palabras_duda):
         sentimiento = "Acompañamiento Técnico"
@@ -1420,124 +1690,225 @@ async def chat_con_gemini(request: ChatRequest):
         nivel = "Formativa"
 
     texto_generado = ""
+    origen = "rag_local"
 
-    # Invocar Google Gemini de manera asíncrona no bloqueante
-    if GEMINI_API_KEY and GEMINI_API_KEY.strip():
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY.strip()}"
-        payload = {
-            "systemInstruction": {
-                "parts": [{"text": SYSTEM_PROMPT}]
-            },
-            "contents": [
+    contents_gemini = list(historial_contents) + [
+        {
+            "role": "user",
+            "parts": [
                 {
-                    "parts": [
-                        {"text": f"Contexto de clase: {request.tema_actual} (Especialidad: {software_detectado})\nConsulta del estudiante: {texto}"}
-                    ]
+                    "text": (
+                        f"[Sala: {rid} | Software activo: {software_detectado} | Tema: {request.tema_actual}]\n"
+                        f"{texto}"
+                    )
                 }
-            ],
-            "generationConfig": {
-                "temperature": 0.3,
-                "maxOutputTokens": 950
-            }
+            ]
         }
-        try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                res = await client.post(url, json=payload)
-                if res.status_code == 200:
-                    data = res.json()
-                    cands = data.get("candidates", [])
-                    if cands and "content" in cands[0] and "parts" in cands[0]["content"]:
-                        texto_generado = cands[0]["content"]["parts"][0].get("text", "").strip()
-        except Exception as e:
-            print(f"[Asesor Gemini]: Fallback pedagógico activado ({e})")
+    ]
+
+    # 3. Invocar Gemini API con failover entre modelos vigentes y manejo limpio de timeouts/cuotas
+    api_key = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY).strip()
+    if api_key:
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents_gemini,
+            "generationConfig": {"temperature": 0.28, "maxOutputTokens": 1100}
+        }
+        async with httpx.AsyncClient(timeout=14.0) as client:
+            for modelo_cand in GEMINI_CANDIDATE_MODELS:
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo_cand}:generateContent?key={api_key}"
+                    res = await client.post(url, json=payload)
+                    if res.status_code == 200:
+                        data = res.json()
+                        cands = data.get("candidates", [])
+                        if cands and "content" in cands[0] and "parts" in cands[0]["content"]:
+                            partes_txt = [p.get("text", "") for p in cands[0]["content"]["parts"] if p.get("text")]
+                            texto_generado = "".join(partes_txt).strip()
+                            if texto_generado:
+                                origen = "gemini"
+                                break
+                    elif res.status_code == 429:
+                        print(f"[Asesor Gemini]: Cuota temporal en {modelo_cand} (429), intentando fallback...")
+                        continue
+                    elif res.status_code in (400, 404):
+                        continue
+                    else:
+                        print(f"[Asesor Gemini]: Status {res.status_code} en {modelo_cand}")
+                except Exception as e:
+                    print(f"[Asesor Gemini]: Timeout/error en {modelo_cand}: {e}")
 
     if not texto_generado:
-        texto_generado = _obtener_fallback_local(t_lower, software_detectado)
+        texto_generado = generar_fallback_rag(texto, rol_norm, software_detectado, docs_rag)
+        origen = "rag_local"
+
+    tiempo_ms = int((time.perf_counter() - t_inicio) * 1000)
+    total_consultas = _guardar_consulta_chat(
+        db=db,
+        user_id=uid,
+        usuario_email=email_norm,
+        room_id=rid,
+        rol=rol_norm,
+        tema=request.tema_actual,
+        software=software_detectado,
+        mensaje=texto,
+        respuesta=texto_generado,
+        sentimiento=sentimiento,
+        nivel_duda=nivel,
+        origen=origen,
+        tiempo_ms=tiempo_ms
+    )
 
     return ChatResponse(
         respuesta=texto_generado,
         sentimiento=sentimiento,
         nivel_duda=nivel,
-        software_detectado=software_detectado
+        software_detectado=software_detectado,
+        normas_citadas=normas_citadas,
+        total_consultas=total_consultas,
+        origen=origen,
+        tiempo_ms=tiempo_ms
     )
+
 
 @app.post("/api/agente/chat/stream")
 async def chat_con_gemini_stream(request: ChatRequest):
-    """Endpoint de Server-Sent Events (SSE) para respuesta instantánea palabra por palabra."""
+    """Endpoint SSE en tiempo real con RAG normativo peruano + memoria PostgreSQL (últimos 6 mensajes)."""
+    t_inicio = time.perf_counter()
     texto = request.mensaje.strip()
     if not texto:
         raise HTTPException(status_code=400, detail="El mensaje no puede estar vacío")
 
-    software_detectado = "General"
+    rid = _normalizar_room_id(request.room_id)
+    rol_norm = (request.rol or "estudiante").strip().lower()
+
+    # Resolver usuario y recuperar memoria antes de abrir el generador SSE
+    db_init = SessionLocal()
+    try:
+        uid, email_norm = _resolver_usuario_consulta(db_init, request.user_id, request.usuario)
+        historial_contents, historial_texto = _cargar_memoria_conversacional(db_init, uid, email_norm, rid, max_mensajes=6)
+    finally:
+        db_init.close()
+
+    software_detectado = detectar_especialidad(texto, software_hint=request.software, room_id=rid)
+    docs_rag = recuperar_contexto_rag(
+        consulta=texto,
+        software=software_detectado,
+        room_id=rid,
+        historial_texto=historial_texto,
+        top_k=3
+    )
+    normas_citadas = [d["norma"] for d in docs_rag]
+    system_prompt = construir_system_prompt(
+        rol=rol_norm,
+        software=software_detectado,
+        tema_actual=request.tema_actual,
+        room_id=rid,
+        docs_rag=docs_rag
+    )
+
     t_lower = texto.lower()
-    if any(k in t_lower for k in ["revit", "bim", "zapata", "columna", "fierro", "acero", "armadura"]):
-        software_detectado = "Autodesk Revit"
-    elif any(k in t_lower for k in ["s10", "apu", "presupuesto", "rendimiento", "capeco", "metrado"]):
-        software_detectado = "S10 Costos"
-    elif any(k in t_lower for k in ["norma", "rne", "e.060", "e.030", "g.050", "sismo"]):
-        software_detectado = "Normativa RNE"
+    palabras_duda = ["error", "falla", "no puedo", "no entiendo", "se traba", "no me sale", "ayuda", "duda"]
+    sentimiento = "Acompañamiento Técnico" if any(p in t_lower for p in palabras_duda) else "Consulta de Especialidad"
+    nivel = "Refuerzo práctico" if sentimiento == "Acompañamiento Técnico" else "Formativa"
+
+    contents_gemini = list(historial_contents) + [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        f"[Sala: {rid} | Software activo: {software_detectado} | Tema: {request.tema_actual}]\n"
+                        f"{texto}"
+                    )
+                }
+            ]
+        }
+    ]
 
     async def event_generator():
-        yield f"data: {json.dumps({'tipo': 'inicio', 'software': software_detectado})}\n\n"
-        
+        yield f"data: {json.dumps({'tipo': 'inicio', 'estado': 'Analizando normativa RNE...', 'software': software_detectado, 'normas': normas_citadas})}\n\n"
+
         texto_acumulado = ""
         transmision_exitosa = False
+        origen = "rag_local"
 
-        if GEMINI_API_KEY and GEMINI_API_KEY.strip():
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse&key={GEMINI_API_KEY.strip()}"
+        api_key = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY).strip()
+        if api_key:
             payload = {
-                "systemInstruction": {
-                    "parts": [{"text": SYSTEM_PROMPT}]
-                },
-                "contents": [
-                    {
-                        "parts": [
-                            {"text": f"Contexto de clase: {request.tema_actual} (Especialidad: {software_detectado})\nConsulta del estudiante: {texto}"}
-                        ]
-                    }
-                ],
-                "generationConfig": {
-                    "temperature": 0.3,
-                    "maxOutputTokens": 950
-                }
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": contents_gemini,
+                "generationConfig": {"temperature": 0.28, "maxOutputTokens": 1100}
             }
 
-            try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    async with client.stream("POST", url, json=payload) as resp:
-                        if resp.status_code == 200:
-                            async for raw_line in resp.aiter_lines():
-                                line = raw_line.strip()
-                                if line.startswith("data:"):
-                                    line_data = line[5:].strip()
-                                    if not line_data:
-                                        continue
-                                    try:
-                                        chunk_json = json.loads(line_data)
-                                        cands = chunk_json.get("candidates", [])
-                                        if cands and "content" in cands[0]:
-                                            parts = cands[0]["content"].get("parts", [])
-                                            for part in parts:
-                                                part_text = part.get("text", "")
-                                                if part_text:
-                                                    texto_acumulado += part_text
-                                                    transmision_exitosa = True
-                                                    yield f"data: {json.dumps({'chunk': part_text, 'done': False})}\n\n"
-                                    except Exception:
-                                        pass
-            except Exception as e:
-                print(f"[Streaming Gemini]: Switch a respuesta local fluida ({e})")
+            async with httpx.AsyncClient(timeout=18.0) as client:
+                for modelo_cand in GEMINI_CANDIDATE_MODELS:
+                    try:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo_cand}:streamGenerateContent?alt=sse&key={api_key}"
+                        async with client.stream("POST", url, json=payload) as resp:
+                            if resp.status_code == 200:
+                                async for raw_line in resp.aiter_lines():
+                                    line = raw_line.strip()
+                                    if line.startswith("data:"):
+                                        line_data = line[5:].strip()
+                                        if not line_data:
+                                            continue
+                                        try:
+                                            chunk_json = json.loads(line_data)
+                                            cands = chunk_json.get("candidates", [])
+                                            if cands and "content" in cands[0]:
+                                                parts = cands[0]["content"].get("parts", [])
+                                                for part in parts:
+                                                    part_text = part.get("text", "")
+                                                    if part_text:
+                                                        texto_acumulado += part_text
+                                                        transmision_exitosa = True
+                                                        origen = "gemini"
+                                                        yield f"data: {json.dumps({'chunk': part_text, 'done': False})}\n\n"
+                                        except Exception:
+                                            pass
+                                if transmision_exitosa:
+                                    break
+                            elif resp.status_code in (400, 404, 429):
+                                print(f"[Streaming Gemini]: {modelo_cand} devolvió {resp.status_code}, probando respaldo...")
+                                continue
+                    except Exception as e:
+                        print(f"[Streaming Gemini]: Fallback desde {modelo_cand} ({e})")
 
-        # Si el stream externo falló o estuvo indisponible, transmitimos el fallback con ritmo natural
+        # Respaldo RAG normativo fluido si Gemini no estuvo disponible o excedió cuota
         if not transmision_exitosa:
-            respuesta_fallback = _obtener_fallback_local(t_lower, software_detectado)
+            respuesta_fallback = generar_fallback_rag(texto, rol_norm, software_detectado, docs_rag)
+            texto_acumulado = respuesta_fallback
+            origen = "rag_local"
             palabras = respuesta_fallback.split(" ")
-            for i in range(0, len(palabras), 3):
-                grupo = " ".join(palabras[i:i+3]) + (" " if i+3 < len(palabras) else "")
+            for i in range(0, len(palabras), 4):
+                grupo = " ".join(palabras[i:i+4]) + (" " if i+4 < len(palabras) else "")
                 yield f"data: {json.dumps({'chunk': grupo, 'done': False})}\n\n"
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(0.015)
 
-        yield f"data: {json.dumps({'chunk': '', 'done': True, 'software': software_detectado})}\n\n"
+        # Persistir conversación en PostgreSQL y devolver contador real actualizado
+        tiempo_ms = int((time.perf_counter() - t_inicio) * 1000)
+        db_save = SessionLocal()
+        try:
+            total_consultas = _guardar_consulta_chat(
+                db=db_save,
+                user_id=uid,
+                usuario_email=email_norm,
+                room_id=rid,
+                rol=rol_norm,
+                tema=request.tema_actual,
+                software=software_detectado,
+                mensaje=texto,
+                respuesta=texto_acumulado.strip(),
+                sentimiento=sentimiento,
+                nivel_duda=nivel,
+                origen=origen,
+                tiempo_ms=tiempo_ms
+            )
+        finally:
+            db_save.close()
+
+        yield f"data: {json.dumps({'chunk': '', 'done': True, 'software': software_detectado, 'normas': normas_citadas, 'origen': origen, 'total_consultas': total_consultas, 'tiempo_ms': tiempo_ms})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -1548,6 +1919,180 @@ async def chat_con_gemini_stream(request: ChatRequest):
             "X-Accel-Buffering": "no"
         }
     )
+
+
+@app.post("/api/agente/intervencion-ia")
+async def generar_intervencion_pedagogica_ia(req: IntervencionIARequest, db: Session = Depends(get_db)):
+    """
+    Modo Docente (Asistente de Cátedra): analiza el estado biométrico real del alumno
+    (emoción, % atención, alertas de fatiga y software abierto) y genera una micro-estrategia
+    pedagógica + pregunta detonadora personalizada lista para enviar en vivo con 1 clic.
+    """
+    emocion = (req.emocion or "Distraído").strip()
+    em_upper = emocion.upper()
+    atencion = float(req.atencion_pct if req.atencion_pct is not None else 60.0)
+    alertas_fatiga = int(req.alertas_fatiga or 0)
+    rid = _normalizar_room_id(req.room_id)
+    sw = detectar_especialidad(req.tema_clase or "", software_hint=req.software_activo, room_id=rid)
+
+    # Recuperar normativa técnica relevante a la clase actual
+    docs_rag = recuperar_contexto_rag(
+        consulta=f"{req.tema_clase} {sw}",
+        software=sw,
+        room_id=rid,
+        top_k=2
+    )
+    norma_ref = docs_rag[0]["norma"] if docs_rag else "RNE Norma Técnica E.060"
+    rag_ctx = "\n".join(f"- {d['norma']}: {d['contenido'][:450]}" for d in docs_rag)
+
+    motivo_clave = "fatiga" if ("TRISTE" in em_upper or "FATIGA" in em_upper or atencion < 50 or alertas_fatiga >= 2) else (
+        "distraccion" if "DISTRA" in em_upper else "refuerzo"
+    )
+
+    # Fallback estructurado de alta calidad técnica (siempre listo si Gemini falla o hay cuota)
+    if sw == "AutoCAD Civil 3D":
+        fallback_data = {
+            "titulo": f"Micro-Desafío Vial DG-2018 • {req.estudiante_nombre}",
+            "motivo": motivo_clave,
+            "diagnostico": f"{req.estudiante_nombre} muestra estado {emocion} ({round(atencion)}% de atención, {alertas_fatiga} alertas de fatiga) trabajando en AutoCAD Civil 3D.",
+            "estrategia_docente": (
+                "Haz una pausa breve de 20 segundos y pídele que confirme el parámetro DG-2018 en su alineamiento activo "
+                "para reactivar su atención sin exponerlo negativamente."
+            ),
+            "mensaje_chat_aula": (
+                f"👋 ¡Equipo y {req.estudiante_nombre}! Chequeo rápido DG-2018 en Civil 3D: "
+                "¿Cuál es la pendiente longitudinal mínima de drenaje exigida para nuestra rasante? ¡Los leo en el chat!"
+            ),
+            "pregunta_detonadora": {
+                "enunciado": "Según el Manual DG-2018, ¿cuál es la pendiente longitudinal mínima recomendada para asegurar el drenaje superficial en carreteras?",
+                "opciones": ["0.5%", "2.5%", "0.1%"],
+                "correcta": 0
+            },
+            "norma_referencia": "MTC Manual DG-2018 - Sección 303.03",
+            "origen": "rag_local"
+        }
+    elif sw == "S10 Costos":
+        fallback_data = {
+            "titulo": f"Activación APU CAPECO • {req.estudiante_nombre}",
+            "motivo": motivo_clave,
+            "diagnostico": f"{req.estudiante_nombre} registra estado {emocion} ({round(atencion)}% de atención, {alertas_fatiga} alertas de fatiga) en S10 Costos y Presupuestos.",
+            "estrategia_docente": (
+                "Invítalo a verificar el aporte unitario en horas-hombre (hh) de la cuadrilla en su hoja S10 "
+                "con una pregunta de respuesta rápida de 10 segundos."
+            ),
+            "mensaje_chat_aula": (
+                f"👋 ¡Atención clase y {req.estudiante_nombre}! Reto rápido CAPECO en S10: "
+                "Si el rendimiento de concreto en zapatas es 25 m³/día con 2 operarios (8 h), ¿cómo calculamos el aporte unitario (hh)?"
+            ),
+            "pregunta_detonadora": {
+                "enunciado": "En S10 Costos (CAPECO), ¿qué porcentaje de la Mano de Obra (%MO) se asigna habitualmente a Herramientas Manuales?",
+                "opciones": ["3% a 5% de MO", "15% a 20% de MO", "0.5% de Materiales"],
+                "correcta": 0
+            },
+            "norma_referencia": "CAPECO / Norma Técnica de Metrados R.D. 073-2010",
+            "origen": "rag_local"
+        }
+    else:
+        if motivo_clave == "fatiga":
+            fallback_data = {
+                "titulo": f"Pausa Activa + Enfoque E.060 • {req.estudiante_nombre}",
+                "motivo": "fatiga",
+                "diagnostico": f"{req.estudiante_nombre} presenta señales de fatiga/decaimiento ({emocion}, {round(atencion)}% de atención, {alertas_fatiga} alertas) en {sw}.",
+                "estrategia_docente": (
+                    "Propón un respiro visual de 15 segundos (regla 20-20-20) y luego hazle una pregunta breve y accesible "
+                    "sobre recubrimientos en zapatas (Norma E.060 Art. 7.7.1) para devolverle confianza."
+                ),
+                "mensaje_chat_aula": (
+                    f"🌿 Pausa rápida de 15s para descansar la vista en Revit 2026 ({req.estudiante_nombre} y equipo). "
+                    "Al volver, confirmemos juntos: ¿qué recubrimiento mínimo exige la Norma E.060 Art. 7.7.1 para zapatas en contacto con el terreno?"
+                ),
+                "pregunta_detonadora": {
+                    "enunciado": "Según la Norma Técnica E.060 (Art. 7.7.1), ¿cuál es el recubrimiento mínimo del acero en zapatas vaciadas directamente contra el suelo?",
+                    "opciones": ["7.5 cm (75 mm)", "4.0 cm (40 mm)", "2.0 cm (20 mm)"],
+                    "correcta": 0
+                },
+                "norma_referencia": "RNE Norma Técnica E.060 - Art. 7.7.1",
+                "origen": "rag_local"
+            }
+        else:
+            fallback_data = {
+                "titulo": f"Micro-Estrategia E.060/BIM • {req.estudiante_nombre}",
+                "motivo": motivo_clave,
+                "diagnostico": f"{req.estudiante_nombre} registra estado {emocion} ({round(atencion)}% de atención) durante {req.tema_clase} ({sw}).",
+                "estrategia_docente": (
+                    "Reengánchalo en vivo con una verificación puntual en Revit 2026 vinculada a la Norma E.060, "
+                    "pidiéndole confirmar el parámetro en su vista 3D."
+                ),
+                "mensaje_chat_aula": (
+                    f"⚡ ¡Chequeo rápido en vivo, {req.estudiante_nombre} y clase! En nuestro modelo de Revit 2026, "
+                    "¿qué factor de reducción φ aplica la Norma E.060 (Art. 9.3.2) para el diseño a flexión de vigas?"
+                ),
+                "pregunta_detonadora": {
+                    "enunciado": "Según la Norma Técnica E.060 (Art. 9.3.2), ¿cuál es el factor de reducción de resistencia (φ) para flexión sin carga axial?",
+                    "opciones": ["φ = 0.90", "φ = 0.70", "φ = 0.65"],
+                    "correcta": 0
+                },
+                "norma_referencia": "RNE Norma Técnica E.060 - Art. 9.3.2",
+                "origen": "rag_local"
+            }
+
+    # Intentar generación personalizada con Gemini en JSON estructurado
+    api_key = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY).strip()
+    if api_key:
+        prompt_docente = (
+            "Eres el Asistente de Cátedra IA de INGEEDUCA CORP (Perú). Responde EXCLUSIVAMENTE con un JSON válido "
+            "(sin bloques markdown) con exactamente estas llaves:\n"
+            "{\n"
+            '  "titulo": "Título breve de la intervención (máx 60 chars)",\n'
+            '  "diagnostico": "Resumen conciso del estado del estudiante (1-2 líneas)",\n'
+            '  "estrategia_docente": "Micro-estrategia pedagógica accionable para el docente en vivo (2-3 líneas)",\n'
+            '  "mensaje_chat_aula": "Mensaje cálido y motivador listo para publicar en el chat del aula dirigido al alumno/clase",\n'
+            '  "norma_referencia": "Norma y artículo exacto citado (ej. RNE E.060 Art. 7.7.1)",\n'
+            '  "pregunta_detonadora": {\n'
+            '    "enunciado": "Pregunta técnica corta vinculada al software y normativa",\n'
+            '    "opciones": ["Opción correcta", "Distractor 1", "Distractor 2"],\n'
+            '    "correcta": 0\n'
+            "  }\n"
+            "}\n\n"
+            f"DATOS DEL ESTUDIANTE EN VIVO:\n"
+            f"- Nombre: {req.estudiante_nombre}\n"
+            f"- Emoción detectada: {emocion}\n"
+            f"- Nivel de atención: {round(atencion)}%\n"
+            f"- Alertas de fatiga acumuladas: {alertas_fatiga}\n"
+            f"- Software abierto: {sw}\n"
+            f"- Tema de clase: {req.tema_clase}\n\n"
+            f"NORMATIVA DE REFERENCIA:\n{rag_ctx}\n"
+            "Usa notación Unicode limpia (nunca LaTeX con \\ ni $)."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt_docente}]}],
+            "generationConfig": {
+                "temperature": 0.35,
+                "maxOutputTokens": 650,
+                "responseMimeType": "application/json"
+            }
+        }
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            for modelo_cand in GEMINI_CANDIDATE_MODELS:
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo_cand}:generateContent?key={api_key}"
+                    res = await client.post(url, json=payload)
+                    if res.status_code == 200:
+                        data = res.json()
+                        cands = data.get("candidates", [])
+                        if cands and "content" in cands[0] and "parts" in cands[0]["content"]:
+                            raw_txt = cands[0]["content"]["parts"][0].get("text", "").strip()
+                            raw_txt = raw_txt.replace("```json", "").replace("```", "").strip()
+                            parsed = json.loads(raw_txt)
+                            if parsed.get("estrategia_docente") and parsed.get("mensaje_chat_aula"):
+                                parsed["motivo"] = motivo_clave
+                                parsed["norma_referencia"] = parsed.get("norma_referencia") or norma_ref
+                                parsed["origen"] = "gemini"
+                                return parsed
+                except Exception as err_int:
+                    print(f"[Intervencion IA Gemini]: fallback desde {modelo_cand} ({err_int})")
+
+    return fallback_data
 
 # --------------------------------------------------------------------------
 # ENDPOINTS DE AUTENTICACIÓN Y GESTIÓN DE USUARIOS (BASE DE DATOS REAL)
