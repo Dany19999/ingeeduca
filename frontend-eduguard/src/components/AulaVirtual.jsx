@@ -220,6 +220,7 @@ export default function AulaVirtual({
   const isPredictingRef = useRef(false);
   const ultimoEnvioMetricaRef = useRef(0);
   const ultimoEnvioWsTelemetriaRef = useRef(0);
+  const ultimaEmocionWsRef = useRef("");
   const ultimoIncidenteEmitidoRef = useRef(0);
 
   // Estado del flujo de cámara real
@@ -1488,10 +1489,10 @@ export default function AulaVirtual({
     // Persistir de inmediato en PostgreSQL backend
     enviarMetricasBackend(nuevoEstado, nuevoScore, 1.0);
 
-    // Reanudar la detección automática de IA después de 15 segundos
+    // Reanudar la detección automática de IA después de 6 segundos
     setTimeout(() => {
       setBloquearSimulacionManual(false);
-    }, 15000);
+    }, 6000);
   };
 
   // Bucle de inferencia en tiempo real controlado (600ms - 1000ms) con limpieza defensiva
@@ -1549,10 +1550,10 @@ export default function AulaVirtual({
         const nuevoScore = calcularScoreAtencion(claseNormalizada, maxProb);
         const certPct = Math.round(maxProb * 100);
 
-        // Control de micro-alertas pedagógicas automáticas y emisión de incidentes en tiempo real
+        // Control de micro-alertas pedagógicas automáticas (~1.8s sostenidos a 180ms/ciclo)
         if (claseNormalizada === "Distraído" || nuevoScore < 45 || claseNormalizada === "Triste") {
           conteoDistraccionRef.current += 1;
-          if (conteoDistraccionRef.current >= 3) {
+          if (conteoDistraccionRef.current >= 10) {
             const desc = claseNormalizada === "Triste"
               ? "Fatiga detectada por Visión IA"
               : "Distracción detectada por Visión IA";
@@ -1567,7 +1568,7 @@ export default function AulaVirtual({
             emitirAlertaIncidente("INCIDENTE_CONDUCTA", desc, nuevoScore);
           }
         } else if (claseNormalizada === "Atento" || claseNormalizada === "Alegre") {
-          conteoDistraccionRef.current = Math.max(0, conteoDistraccionRef.current - 1);
+          conteoDistraccionRef.current = Math.max(0, conteoDistraccionRef.current - 2);
         }
 
         setIaPrediccionInfo((prev) => {
@@ -1592,10 +1593,12 @@ export default function AulaVirtual({
           setEmocionActual((prev) => (prev === claseNormalizada ? prev : claseNormalizada));
           setScoreAtencion((prev) => (prev === nuevoScore ? prev : nuevoScore));
 
-          // Emitir telemetría por WebSocket a los participantes del aula (máximo 1 vez cada 2 segundos)
+          // Emitir telemetría INMEDIATAMENTE si la emoción cambió, o cada 2s si se mantiene igual
           const ahoraWs = Date.now();
-          if (ahoraWs - ultimoEnvioWsTelemetriaRef.current >= 2000) {
+          const cambioEmocion = ultimaEmocionWsRef.current !== claseNormalizada;
+          if (cambioEmocion || ahoraWs - ultimoEnvioWsTelemetriaRef.current >= 2000) {
             ultimoEnvioWsTelemetriaRef.current = ahoraWs;
+            ultimaEmocionWsRef.current = claseNormalizada;
             if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
               wsRef.current.send(JSON.stringify({
                 tipo: "telemetria",
@@ -1623,9 +1626,9 @@ export default function AulaVirtual({
             });
           }
 
-          // Persistir en PostgreSQL backend cada 3.5 segundos (ventana de 3 a 5 seg)
+          // Persistir en PostgreSQL backend si cambió la emoción o cada 3.5 segundos
           const ahora = Date.now();
-          if (ahora - ultimoEnvioMetricaRef.current >= 3500) {
+          if (cambioEmocion || ahora - ultimoEnvioMetricaRef.current >= 3500) {
             ultimoEnvioMetricaRef.current = ahora;
             enviarMetricasBackend(claseNormalizada, nuevoScore, maxProb);
           }
@@ -1635,7 +1638,7 @@ export default function AulaVirtual({
       } finally {
         isPredictingRef.current = false;
       }
-    }, 400); // Intervalo optimizado a 400 ms (2.5 FPS) con auto-calibración e histéresis
+    }, 180); // Intervalo en tiempo real (~5.5 FPS) con pose 3D, EAR y auto-calibración
 
     return () => {
       cancelado = true;
@@ -2849,12 +2852,17 @@ export default function AulaVirtual({
                             <Sparkles size={10} className="text-emerald-600" />
                             <span>Tu Estado en Vivo:</span>
                             {modeloCargado && (
-                              <span
-                                title={iaPrediccionInfo?.motivo || "MediaPipe Face Landmarker 3D"}
-                                className="text-[8px] bg-emerald-100 text-emerald-800 font-bold px-1.5 py-0.2 rounded-full border border-emerald-300"
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  modeloIaRef.current?.resetCalibration?.();
+                                }}
+                                title={iaPrediccionInfo?.motivo ? `${iaPrediccionInfo.motivo} • Clic para recalibrar rostro neutro` : "Clic para recalibrar rostro neutro"}
+                                className="text-[8px] bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold px-1.5 py-0.2 rounded-full border border-emerald-300 cursor-pointer transition-colors"
                               >
-                                IA 3D Activa
-                              </span>
+                                {iaPrediccionInfo?.motivo || "IA 3D Activa"}
+                              </button>
                             )}
                           </span>
                           <span className="text-[9px] font-mono text-emerald-700 font-bold">
