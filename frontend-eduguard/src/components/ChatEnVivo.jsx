@@ -181,28 +181,28 @@ function ChatEnVivo({
   return (
     <div className="flex flex-col h-full bg-slate-50 md:border-l border-slate-200 select-none overflow-hidden">
       {/* Header del Chat */}
-      <div className="p-3.5 bg-white border-b border-slate-200 flex items-center justify-between shrink-0 shadow-2xs">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center font-bold shadow-xs">
+      <div className="p-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 shadow-2xs">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
             <MessageSquare size={16} />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="text-xs font-black text-slate-900 leading-tight">
-                Chat en Vivo de Sala
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <h3 className="text-xs font-black text-slate-900 leading-tight truncate">
+                Chat en Vivo
               </h3>
-              <span className="flex items-center gap-1 font-mono text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.2 rounded-full font-bold">
+              <span className="flex items-center gap-1 font-mono text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.2 rounded-full font-bold shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                 ONLINE
               </span>
             </div>
-            <p className="text-[10px] text-slate-500 font-mono truncate max-w-[200px]">
+            <p className="text-[10px] text-slate-500 font-mono truncate">
               {temaClase}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => setSonidoHabilitado(!sonidoHabilitado)}
             className={`p-1.5 rounded-lg border transition-all cursor-pointer ${
@@ -218,11 +218,11 @@ function ChatEnVivo({
           {typeof onCerrar === "function" && (
             <button
               onClick={onCerrar}
-              className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 border border-slate-200 transition-colors cursor-pointer flex items-center gap-1 text-xs font-bold"
+              className="md:hidden p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 border border-slate-200 transition-colors cursor-pointer flex items-center gap-1 text-xs font-bold"
               title="Cerrar chat"
             >
               <X size={14} />
-              <span className="text-[11px]">✕ Cerrar</span>
+              <span className="text-[11px]">Cerrar</span>
             </button>
           )}
         </div>

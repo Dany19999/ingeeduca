@@ -2549,7 +2549,7 @@ export default function AulaVirtual({
 
               {/* Tira Lateral de Cámaras (Docente y Estudiante) */}
               {!pantallaMaximizada && (
-                <div className="w-full lg:w-80 flex flex-col gap-3 shrink-0">
+                <div className="w-full lg:w-80 flex flex-col gap-3 shrink-0 lg:overflow-y-auto lg:max-h-full lg:pr-0.5">
                 
                 {/* 1. MÓDULO CÁMARA DEL DOCENTE */}
                 <div
@@ -2558,7 +2558,7 @@ export default function AulaVirtual({
                       iniciarCamara();
                     }
                   }}
-                  className={`w-full aspect-video md:aspect-auto md:min-h-[240px] md:h-60 rounded-2xl bg-slate-900 border-2 border-emerald-500/70 relative overflow-hidden shadow-sm flex flex-col justify-between p-3.5 group ${
+                  className={`w-full shrink-0 aspect-video md:h-48 lg:h-44 rounded-2xl bg-slate-900 border-2 border-emerald-500/70 relative overflow-hidden shadow-sm flex flex-col justify-between p-3 group ${
                     rol === "docente" && !streamLocal ? "cursor-pointer hover:border-emerald-400" : ""
                   }`}
                 >
@@ -2664,7 +2664,7 @@ export default function AulaVirtual({
 
                 {/* RESUMEN DE ATENCIÓN GRUPAL Y ESTADO DE CABINA (SOLO MODO DOCENTE) */}
                 {rol === "docente" && (
-                  <div className="rounded-2xl bg-gradient-to-br from-slate-900 via-slate-950 to-emerald-950 text-white p-3.5 border border-emerald-500/40 shadow-sm space-y-2.5">
+                  <div className="shrink-0 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-950 to-emerald-950 text-white p-3 border border-emerald-500/40 shadow-sm space-y-2">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5">
                         <Sparkles size={14} className="text-emerald-400" />
@@ -2705,9 +2705,9 @@ export default function AulaVirtual({
                 )}
 
                 {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE (VISTA LIMPIA SIN TAPAR EL ROSTRO) */}
-                <div className="w-full rounded-2xl bg-white border border-slate-200 hover:border-emerald-300 transition-all overflow-hidden shadow-sm flex flex-col group">
-                  {/* Contenedor de video 100% despejado */}
-                  <div className="relative w-full aspect-video bg-slate-950 overflow-hidden">
+                <div className="w-full shrink-0 rounded-2xl bg-white border border-slate-200 hover:border-emerald-300 transition-all overflow-hidden shadow-sm flex flex-col group">
+                  {/* Contenedor de video 100% despejado con altura mínima garantizada */}
+                  <div className="relative w-full aspect-video min-h-[168px] bg-slate-950 overflow-hidden shrink-0">
                     {camaraActiva ? (
                       rol === "estudiante" && estadoCamara === "activa" && streamLocal ? (
                         <video
@@ -2950,7 +2950,7 @@ export default function AulaVirtual({
                 </div>
 
                 {/* 3. RESUMEN RÁPIDO DE PARTICIPANTES EN ESCRITORIO (md:flex) */}
-                <div className="hidden md:flex w-full rounded-2xl bg-white border border-slate-200 p-3.5 flex-col justify-between space-y-2 shadow-xs">
+                <div className="hidden md:flex shrink-0 w-full rounded-2xl bg-white border border-slate-200 p-3.5 flex-col justify-between space-y-2 shadow-xs">
                   <div className="flex justify-between items-center text-xs font-bold text-slate-800">
                     <span className="flex items-center gap-1.5 text-slate-900">
                       <Users size={14} className="text-emerald-600" />
