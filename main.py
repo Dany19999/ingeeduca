@@ -1038,15 +1038,54 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                 for other_aid in list(sala_manager.active_websockets.keys()):
                     if other_aid != aula_id:
                         await sala_manager.broadcast(other_aid, datos)
+                # Si es apagado de cámara (paquete liviano), notificar también al canal de alertas docente
+                if datos.get("camara_activa") is False or not datos.get("stream_data"):
+                    try:
+                        await alerta_manager.broadcast(aula_id, datos)
+                        if aula_id != "AULA-101":
+                            await alerta_manager.broadcast("AULA-101", datos)
+                    except Exception:
+                        pass
 
             elif tipo == "leave":
                 if user_key:
+                    info_saliente = sala_manager.salas.get(aula_id, {}).get("participantes", {}).get(user_key, {})
+                    rol_saliente = str(info_saliente.get("rol") or "").lower()
+                    nombre_saliente = info_saliente.get("nombre") or ""
                     sala_manager.remover_presencia(aula_id, user_key)
                     estado = sala_manager.obtener_estado(aula_id)
                     await sala_manager.broadcast(aula_id, {
                         "tipo": "presencia_actualizada",
                         "participantes": estado["participantes"]
                     })
+                    # Limpiar cámara del participante que salió para evitar imagen congelada
+                    ev_off = (
+                        {
+                            "tipo": "STREAM_VIDEO_DOCENTE",
+                            "aula_id": aula_id,
+                            "camara_activa": False,
+                            "stream_data": None,
+                            "frame_ts": int(time.time() * 1000)
+                        }
+                        if rol_saliente == "docente"
+                        else {
+                            "tipo": "STREAM_VIDEO_ESTUDIANTE",
+                            "aula_id": aula_id,
+                            "estudiante": nombre_saliente,
+                            "estudiante_id": info_saliente.get("id") or user_key,
+                            "camara_activa": False,
+                            "stream_data": None,
+                            "frame_ts": int(time.time() * 1000)
+                        }
+                    )
+                    await sala_manager.broadcast(aula_id, ev_off)
+                    for other_aid in list(sala_manager.active_websockets.keys()):
+                        if other_aid != aula_id:
+                            await sala_manager.broadcast(other_aid, ev_off)
+                    try:
+                        await alerta_manager.broadcast("AULA-101", ev_off)
+                    except Exception:
+                        pass
 
             else:
                 # Retransmitir cualquier otro evento a los clientes de la sala
@@ -1055,12 +1094,42 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
     except WebSocketDisconnect:
         sala_manager.active_websockets[aula_id].discard(websocket)
         if user_key:
+            info_saliente = sala_manager.salas.get(aula_id, {}).get("participantes", {}).get(user_key, {})
+            rol_saliente = str(info_saliente.get("rol") or "").lower()
+            nombre_saliente = info_saliente.get("nombre") or ""
             sala_manager.remover_presencia(aula_id, user_key)
             estado = sala_manager.obtener_estado(aula_id)
             await sala_manager.broadcast(aula_id, {
                 "tipo": "presencia_actualizada",
                 "participantes": estado["participantes"]
             })
+            ev_off = (
+                {
+                    "tipo": "STREAM_VIDEO_DOCENTE",
+                    "aula_id": aula_id,
+                    "camara_activa": False,
+                    "stream_data": None,
+                    "frame_ts": int(time.time() * 1000)
+                }
+                if rol_saliente == "docente"
+                else {
+                    "tipo": "STREAM_VIDEO_ESTUDIANTE",
+                    "aula_id": aula_id,
+                    "estudiante": nombre_saliente,
+                    "estudiante_id": info_saliente.get("id") or user_key,
+                    "camara_activa": False,
+                    "stream_data": None,
+                    "frame_ts": int(time.time() * 1000)
+                }
+            )
+            await sala_manager.broadcast(aula_id, ev_off)
+            for other_aid in list(sala_manager.active_websockets.keys()):
+                if other_aid != aula_id:
+                    await sala_manager.broadcast(other_aid, ev_off)
+            try:
+                await alerta_manager.broadcast("AULA-101", ev_off)
+            except Exception:
+                pass
     except Exception:
         sala_manager.active_websockets[aula_id].discard(websocket)
 

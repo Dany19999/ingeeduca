@@ -206,6 +206,21 @@ export default function DashboardDocente({
   const [cargandoEstrategiaIa, setCargandoEstrategiaIa] = useState(false);
   const wsAlertasRef = useRef(null);
   const reconnectWsRef = useRef(null);
+  const ultimoOffEstDashboardRef = useRef({});
+
+  // Watchdog anti-congelamiento en el Dashboard Docente (limpia frames si el alumno apaga cámara o pierde red > 2.8s)
+  useEffect(() => {
+    const t = setInterval(() => {
+      const ahora = Date.now();
+      setStreamEstudiantesMap((prev) => {
+        if (prev._ultimoTs && ahora - prev._ultimoTs > 2800) {
+          return {};
+        }
+        return prev;
+      });
+    }, 1200);
+    return () => clearInterval(t);
+  }, []);
 
   const cargarAlertasIniciales = async () => {
     try {
@@ -260,7 +275,9 @@ export default function DashboardDocente({
             } else if (data.tipo === "STREAM_VIDEO_ESTUDIANTE") {
               const key = data.estudiante_id ? String(data.estudiante_id) : (data.estudiante || "estudiante");
               const init = (data.estudiante || "").substring(0, 2).toUpperCase();
+              const fTs = Number(data.frame_ts) || Date.now();
               if (data.camara_activa === false || !data.stream_data) {
+                ultimoOffEstDashboardRef.current[key] = Math.max(ultimoOffEstDashboardRef.current[key] || 0, fTs, Date.now());
                 setStreamEstudiantesMap((prev) => {
                   const next = { ...prev };
                   delete next[key];
@@ -272,10 +289,13 @@ export default function DashboardDocente({
                   if (!data.estudiante || next._ultimoNombre === data.estudiante) {
                     delete next._ultimo;
                     delete next._ultimoNombre;
+                    delete next._ultimoTs;
                   }
                   return next;
                 });
               } else {
+                const offTs = ultimoOffEstDashboardRef.current[key] || 0;
+                if (Date.now() - offTs < 800 && fTs <= offTs) return;
                 setStreamEstudiantesMap((prev) => ({
                   ...prev,
                   [key]: data.stream_data,
@@ -285,7 +305,8 @@ export default function DashboardDocente({
                   } : {}),
                   ...(init ? { [init]: data.stream_data } : {}),
                   _ultimo: data.stream_data,
-                  _ultimoNombre: data.estudiante || ""
+                  _ultimoNombre: data.estudiante || "",
+                  _ultimoTs: Date.now()
                 }));
               }
             } else if (data.tipo === "INCIDENTE_CONDUCTA" || data.tipo === "ALERTA_EMITIDA") {
@@ -595,7 +616,9 @@ export default function DashboardDocente({
             } else if (data.tipo === "STREAM_VIDEO_ESTUDIANTE") {
               const key = data.estudiante_id ? String(data.estudiante_id) : (data.estudiante || "estudiante");
               const init = (data.estudiante || "").substring(0, 2).toUpperCase();
+              const fTs = Number(data.frame_ts) || Date.now();
               if (data.camara_activa === false || !data.stream_data) {
+                ultimoOffEstDashboardRef.current[key] = Math.max(ultimoOffEstDashboardRef.current[key] || 0, fTs, Date.now());
                 setStreamEstudiantesMap((prev) => {
                   const next = { ...prev };
                   delete next[key];
@@ -607,10 +630,13 @@ export default function DashboardDocente({
                   if (!data.estudiante || next._ultimoNombre === data.estudiante) {
                     delete next._ultimo;
                     delete next._ultimoNombre;
+                    delete next._ultimoTs;
                   }
                   return next;
                 });
               } else {
+                const offTs = ultimoOffEstDashboardRef.current[key] || 0;
+                if (Date.now() - offTs < 800 && fTs <= offTs) return;
                 setStreamEstudiantesMap((prev) => ({
                   ...prev,
                   [key]: data.stream_data,
@@ -620,7 +646,8 @@ export default function DashboardDocente({
                   } : {}),
                   ...(init ? { [init]: data.stream_data } : {}),
                   _ultimo: data.stream_data,
-                  _ultimoNombre: data.estudiante || ""
+                  _ultimoNombre: data.estudiante || "",
+                  _ultimoTs: Date.now()
                 }));
               }
             }

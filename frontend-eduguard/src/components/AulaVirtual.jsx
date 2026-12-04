@@ -91,7 +91,11 @@ export default function AulaVirtual({
   // Controles de Hardware y Conferencia
   const [micActivo, setMicActivo] = useState(true);
   const [camaraActiva, setCamaraActiva] = useState(true);
-  const [camaraDocenteActiva, setCamaraDocenteActiva] = useState(true);
+  const [camaraDocenteActiva, setCamaraDocenteActiva] = useState(rol === "docente");
+  const camaraActivaRef = useRef(true);
+  const ultimoTsVideoDocenteRef = useRef(0);
+  const ultimoOffDocenteTsRef = useRef(0);
+  const ultimoOffEstudianteTsRef = useRef({});
   const [pantallaCompartida, setPantallaCompartida] = useState(true);
   const [presentadorActual, setPresentadorActual] = useState({
     id: "docente-titular",
@@ -502,8 +506,11 @@ export default function AulaVirtual({
     setStreamLocal(stream);
     setEstadoCamara("activa");
     setErrorCamaraMsg("");
-    setCamaraDocenteActiva(true);
+    camaraActivaRef.current = true;
     setCamaraActiva(true);
+    if (rol === "docente") {
+      setCamaraDocenteActiva(true);
+    }
 
     // Conectar inmediatamente a los elementos video del DOM
     const attachVideo = () => {
@@ -741,18 +748,24 @@ export default function AulaVirtual({
     }, 3500);
 
     let pingIntervalAula = null;
-    // Watchdog anti-congelamiento: limpia frames si un celular se bloquea o pierde red > 4.5s
+    // Watchdog anti-congelamiento bidireccional: limpia frames si dejan de llegar > 2.8s
     const staleStreamTimer = setInterval(() => {
       const ahora = Date.now();
       if (rol === "docente") {
         setStreamVideoEstudiantes((prev) => {
-          if (prev._ultimoTs && ahora - prev._ultimoTs > 4500) {
+          if (prev._ultimoTs && ahora - prev._ultimoTs > 2800) {
             return {};
           }
           return prev;
         });
+      } else if (rol === "estudiante") {
+        if (ultimoTsVideoDocenteRef.current > 0 && ahora - ultimoTsVideoDocenteRef.current > 2800) {
+          ultimoTsVideoDocenteRef.current = 0;
+          setStreamVideoDocente(null);
+          setCamaraDocenteActiva(false);
+        }
       }
-    }, 2500);
+    }, 1200);
 
     try {
       const wsUrl = getWsAulaUrl(aulaId);
@@ -846,10 +859,18 @@ export default function AulaVirtual({
             }
           } else if (mensaje.tipo === "STREAM_VIDEO_DOCENTE") {
             if (rol === "estudiante") {
+              const fTs = Number(mensaje.frame_ts) || Date.now();
               if (mensaje.camara_activa === false || !mensaje.stream_data) {
+                ultimoOffDocenteTsRef.current = Math.max(ultimoOffDocenteTsRef.current, fTs, Date.now());
+                ultimoTsVideoDocenteRef.current = 0;
                 setStreamVideoDocente(null);
                 setCamaraDocenteActiva(false);
               } else {
+                // Descartar frames rezagados en red si acaban de apagar la cámara del docente
+                if (Date.now() - ultimoOffDocenteTsRef.current < 750 && fTs <= ultimoOffDocenteTsRef.current) {
+                  return;
+                }
+                ultimoTsVideoDocenteRef.current = Date.now();
                 setStreamVideoDocente(mensaje.stream_data);
                 setCamaraDocenteActiva(true);
               }
@@ -858,7 +879,15 @@ export default function AulaVirtual({
             if (rol === "docente") {
               const estId = mensaje.estudiante_id ? String(mensaje.estudiante_id) : "";
               const estNom = mensaje.estudiante || "";
+              const claveOff = estId || estNom || "_global";
+              const fTs = Number(mensaje.frame_ts) || Date.now();
+
               if (mensaje.camara_activa === false || !mensaje.stream_data) {
+                ultimoOffEstudianteTsRef.current[claveOff] = Math.max(
+                  ultimoOffEstudianteTsRef.current[claveOff] || 0,
+                  fTs,
+                  Date.now()
+                );
                 setStreamVideoEstudiantes((prev) => {
                   const next = { ...prev };
                   if (estId) delete next[estId];
@@ -867,10 +896,16 @@ export default function AulaVirtual({
                     delete next._ultimo;
                     delete next._ultimoNombre;
                     delete next._ultimoId;
+                    delete next._ultimoTs;
                   }
                   return next;
                 });
               } else {
+                // Ignorar frames en tránsito que llegan milisegundos después de apagar cámara
+                const offTs = ultimoOffEstudianteTsRef.current[claveOff] || 0;
+                if (Date.now() - offTs < 800 && fTs <= offTs) {
+                  return;
+                }
                 setStreamVideoEstudiantes((prev) => ({
                   ...prev,
                   ...(estId ? { [estId]: mensaje.stream_data } : {}),
@@ -994,7 +1029,10 @@ export default function AulaVirtual({
 
     timerStreamDocenteRef.current = setInterval(() => {
       try {
+        if (!camaraActivaRef.current) return;
         if (typeof document !== "undefined" && document.hidden) return;
+        const tracksActivos = streamLocal.getVideoTracks().some((t) => t.enabled && t.readyState === "live");
+        if (!tracksActivos) return;
         const ws = wsRef.current;
         if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 120000) return;
 
@@ -1013,6 +1051,8 @@ export default function AulaVirtual({
             JSON.stringify({
               tipo: "STREAM_VIDEO_DOCENTE",
               aula_id: aulaId,
+              camara_activa: true,
+              frame_ts: Date.now(),
               stream_data: dataUrl
             })
           );
@@ -1058,7 +1098,10 @@ export default function AulaVirtual({
 
     timerStreamEstudianteRef.current = setInterval(() => {
       try {
+        if (!camaraActivaRef.current) return;
         if (typeof document !== "undefined" && document.hidden) return;
+        const tracksActivos = streamLocal.getVideoTracks().some((t) => t.enabled && t.readyState === "live");
+        if (!tracksActivos) return;
         const ws = wsRef.current;
         if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 100000) return;
 
@@ -1079,6 +1122,8 @@ export default function AulaVirtual({
               aula_id: aulaId,
               estudiante: usuario?.nombre || "Estudiante",
               estudiante_id: usuario?.id || "estudiante",
+              camara_activa: true,
+              frame_ts: Date.now(),
               stream_data: dataUrl
             })
           );
@@ -2049,6 +2094,7 @@ export default function AulaVirtual({
 
   const handleToggleCamara = () => {
     if (!streamLocal || estadoCamara !== "activa") {
+      camaraActivaRef.current = true;
       setCamaraActiva(true);
       if (rol === "docente") {
         setCamaraDocenteActiva(true);
@@ -2056,6 +2102,20 @@ export default function AulaVirtual({
       iniciarCamara();
     } else {
       const nuevo = !camaraActiva;
+      camaraActivaRef.current = nuevo;
+
+      // Cortar los timers de envío de video de forma SINCRÓNICA antes de avisar apagado
+      if (!nuevo) {
+        if (timerStreamEstudianteRef.current) {
+          clearInterval(timerStreamEstudianteRef.current);
+          timerStreamEstudianteRef.current = null;
+        }
+        if (timerStreamDocenteRef.current) {
+          clearInterval(timerStreamDocenteRef.current);
+          timerStreamDocenteRef.current = null;
+        }
+      }
+
       setCamaraActiva(nuevo);
       if (rol === "docente") {
         setCamaraDocenteActiva(nuevo);
@@ -2065,25 +2125,35 @@ export default function AulaVirtual({
           track.enabled = nuevo;
         });
       }
-      // Notificar inmediatamente a los demás participantes cuando se apaga la cámara para evitar imagen congelada
-      if (!nuevo && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        if (rol === "estudiante") {
-          wsRef.current.send(JSON.stringify({
-            tipo: "STREAM_VIDEO_ESTUDIANTE",
-            aula_id: aulaId,
-            estudiante: usuario?.nombre || "Estudiante",
-            estudiante_id: usuario?.id || "estudiante",
-            camara_activa: false,
-            stream_data: null
-          }));
-        } else if (rol === "docente") {
-          wsRef.current.send(JSON.stringify({
-            tipo: "STREAM_VIDEO_DOCENTE",
-            aula_id: aulaId,
-            camara_activa: false,
-            stream_data: null
-          }));
-        }
+
+      // Notificar inmediatamente (y reconfirmar a los 260ms) para vencer cualquier frame en tránsito
+      if (!nuevo) {
+        const emitirApagado = () => {
+          if (camaraActivaRef.current) return;
+          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            if (rol === "estudiante") {
+              wsRef.current.send(JSON.stringify({
+                tipo: "STREAM_VIDEO_ESTUDIANTE",
+                aula_id: aulaId,
+                estudiante: usuario?.nombre || "Estudiante",
+                estudiante_id: usuario?.id || "estudiante",
+                camara_activa: false,
+                frame_ts: Date.now(),
+                stream_data: null
+              }));
+            } else if (rol === "docente") {
+              wsRef.current.send(JSON.stringify({
+                tipo: "STREAM_VIDEO_DOCENTE",
+                aula_id: aulaId,
+                camara_activa: false,
+                frame_ts: Date.now(),
+                stream_data: null
+              }));
+            }
+          }
+        };
+        emitirApagado();
+        setTimeout(emitirApagado, 260);
       }
     }
   };
