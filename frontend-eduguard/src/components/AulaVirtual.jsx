@@ -201,6 +201,7 @@ export default function AulaVirtual({
   const [opcionPreguntaSeleccionada, setOpcionPreguntaSeleccionada] = useState(null);
   const [tiempoDescansoVisual, setTiempoDescansoVisual] = useState(15);
   const [intervencionEnviadaA, setIntervencionEnviadaA] = useState(null);
+  const intervencionesProcesadasRef = useRef(new Set());
   const [pestanaMovil, setPestanaMovil] = useState("chat"); // "chat" | "ia" | "participantes"
   const seccionTabsMovilRef = useRef(null);
   const [mostrarMenuMasMovil, setMostrarMenuMasMovil] = useState(false);
@@ -785,7 +786,34 @@ export default function AulaVirtual({
     if (nuevo) setAudioBloqueado(false);
   }, []);
 
-  // Manejador centralizado para procesar y desplegar intervenciones pedagógicas explícitas del docente
+  // Sonido suave de campana pedagógica cuando el docente envía una intervención real
+  const reproducirSonidoIntervencion = useCallback(() => {
+    if (!altavozActivoRef.current) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = "sine";
+      osc1.frequency.setValueAtTime(523.25, now); // Do5
+      osc1.frequency.exponentialRampToValueAtTime(659.25, now + 0.14); // Mi5
+      gain1.gain.setValueAtTime(0.06, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+
+      osc1.connect(gain1);
+      gain1.connect(ctx.destination);
+      osc1.start(now);
+      osc1.stop(now + 0.34);
+      setTimeout(() => {
+        try { ctx.close(); } catch {}
+      }, 450);
+    } catch {}
+  }, []);
+
+  // Manejador centralizado para procesar y desplegar intervenciones pedagógicas explícitas del docente (app móvil / panel docente)
   const procesarEventoIntervencion = useCallback((data) => {
     if (!data) return;
 
@@ -793,17 +821,34 @@ export default function AulaVirtual({
     if (payload.tipo !== "INTERVENCION_DOCENTE" && payload.tipo !== "MICRO_PAUSA_DOCENTE") return;
     if (rol !== "estudiante") return;
 
-    const estObjetivo = (payload.estudiante || "").toLowerCase().trim();
-    const miNombre = (usuario?.nombre || "").toLowerCase().trim();
-    const miCorreo = (usuario?.email || usuario?.correo || "").toLowerCase().trim();
-    const miId = usuario?.id != null ? String(usuario.id) : "";
+    const normalizar = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim();
+
+    const estObjetivo = normalizar(payload.estudiante_nombre || payload.estudiante);
+    const miNombre = normalizar(usuario?.nombre);
+    const miCorreo = normalizar(usuario?.email || usuario?.correo);
+    const miId = usuario?.id != null ? String(usuario.id).trim() : "";
     const objId = payload.estudiante_id != null ? String(payload.estudiante_id).trim() : "";
+    const objIdLower = objId.toLowerCase();
 
-    const targetAula = String(payload.aula_id || "").toUpperCase().trim();
+    const targetAula = String(payload.room_id || payload.aula_id || "").toUpperCase().trim();
     const miAula = String(aulaId || "AULA-101").toUpperCase().trim();
-    const aulaCoincide = !targetAula || targetAula === miAula || targetAula.includes(miAula) || miAula.includes(targetAula);
+    const aulaCoincide =
+      !targetAula ||
+      targetAula === "AULA-101" ||
+      targetAula === miAula ||
+      targetAula.includes(miAula) ||
+      miAula.includes(targetAula);
 
-    const esDirigidoATodos = (!estObjetivo || estObjetivo === "todos") && !objId;
+    const esDirigidoATodos =
+      objIdLower === "todos" ||
+      estObjetivo === "todos" ||
+      (!estObjetivo && !objId);
+
     const coincideId = Boolean(objId && miId && objId === miId);
     const coincideNombreOCorreo = Boolean(
       estObjetivo &&
@@ -813,33 +858,28 @@ export default function AulaVirtual({
     );
 
     const debeMostrar = esDirigidoATodos ? aulaCoincide : (coincideId || coincideNombreOCorreo);
+    if (!debeMostrar) return;
 
-    if (debeMostrar) {
-      setIntervencionPedagogica(payload);
-      setMostrarModalIntervencion(true);
-      setOpcionPreguntaSeleccionada(null);
-      setTiempoDescansoVisual(15);
+    // Deduplicación por ID/timestamp para que WS + polling HTTP nunca repitan una alerta ya cerrada
+    const claveUnica = String(
+      payload.id || `${payload.timestamp || ""}_${objId}_${estObjetivo}_${(payload.mensaje || "").slice(0, 32)}`
+    );
+    if (intervencionesProcesadasRef.current.has(claveUnica)) return;
+    intervencionesProcesadasRef.current.add(claveUnica);
 
-      // Registrar también como aviso destacado en el flujo normal del Chat en Vivo
-      const msgTexto = payload.mensaje || "Tu docente te sugiere tomar una breve micro-pausa pedagógica.";
-      const idMsg = `interv_${payload.timestamp || Date.now()}`;
-      setMensajesChat((prev) => {
-        if (prev.some((m) => m.id === idMsg)) return prev;
-        return [
-          ...prev,
-          {
-            id: idMsg,
-            remitente: payload.docente_nombre || clase?.docente || "Docente Titular",
-            rol: "docente",
-            correo: "",
-            texto: `📌 ${payload.titulo || "Micro-Pausa Pedagógica Sugerida"}: ${msgTexto}`,
-            hora: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-            timestamp: Date.now()
-          }
-        ];
-      });
-    }
-  }, [aulaId, rol, usuario, clase]);
+    const payloadNormalizado = {
+      ...payload,
+      docente_nombre: payload.docente_nombre || payload.docente || clase?.docente || "Mg. Ing. Víctor Huamán",
+      titulo: payload.titulo || "Micro-Pausa Pedagógica del Docente",
+      mensaje: payload.mensaje || "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la clase."
+    };
+
+    reproducirSonidoIntervencion();
+    setIntervencionPedagogica(payloadNormalizado);
+    setMostrarModalIntervencion(true);
+    setOpcionPreguntaSeleccionada(null);
+    setTiempoDescansoVisual(15);
+  }, [aulaId, rol, usuario, clase, reproducirSonidoIntervencion]);
 
   // Sincronización en tiempo real de la sala (WebSocket + Polling bidireccional)
   useEffect(() => {
@@ -875,6 +915,10 @@ export default function AulaVirtual({
           const estado = await resPresencia.json();
           if (estado?.participantes && !desmontado) {
             setParticipantesEnSala(estado.participantes);
+          }
+          // Respaldo HTTP de intervenciones recientes del docente (si el WebSocket reconectó brevemente)
+          if (rol === "estudiante" && Array.isArray(estado?.intervenciones) && !desmontado) {
+            estado.intervenciones.forEach((ev) => procesarEventoIntervencion(ev));
           }
           if (estado?.pantalla && !desmontado) {
             const p = estado.pantalla;
@@ -2880,36 +2924,31 @@ export default function AulaVirtual({
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         <div className="flex-1 p-2 sm:p-4 flex flex-col gap-3 min-h-0 overflow-y-auto lg:overflow-hidden">
           
-          {/* BANNER COMPACTO DESCARTABLE DE INTERVENCIÓN DOCENTE (SOLO POR EVENTO EXPLÍCITO DEL DOCENTE, NUNCA FLOTANTE SOBRE EL CHAT) */}
+          {/* TARJETA COMPACTA DESCARTABLE DE INTERVENCIÓN DEL DOCENTE (SOLO CUANDO LLEGA ORDEN EXPLÍCITA DE LA APP MÓVIL/DOCENTE, SIN DESORDENAR EL CHAT) */}
           {rol === "estudiante" && intervencionPedagogica && mostrarModalIntervencion && (
-            <div className="shrink-0 w-full rounded-2xl bg-amber-50 border border-amber-300 px-3.5 py-3 shadow-sm flex flex-col gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">
+            <div className="shrink-0 w-full rounded-2xl bg-amber-50 border-2 border-amber-300 px-3.5 py-3 shadow-md flex flex-col gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">
               <div className="flex items-start justify-between gap-2.5">
                 <div className="flex items-start gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-800 border border-amber-300 flex items-center justify-center shrink-0 mt-0.5">
-                    <Sparkles size={16} />
+                  <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 border border-amber-300 flex items-center justify-center shrink-0 mt-0.5 shadow-2xs">
+                    <Sparkles size={17} />
                   </div>
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <h4 className="text-xs sm:text-sm font-black text-slate-900">
-                        {intervencionPedagogica.titulo || "Micro-Pausa Pedagógica Sugerida"}
+                        {intervencionPedagogica.titulo || "Micro-Pausa Pedagógica del Docente"}
                       </h4>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-200/70 text-amber-900">
-                        {intervencionPedagogica.docente_nombre || nombreDocente}
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-950 border border-amber-300/70">
+                        {intervencionPedagogica.docente_nombre || "Mg. Ing. Víctor Huamán"}
                       </span>
                     </div>
-                    <p className="text-xs text-slate-700 leading-snug">
+                    <p className="text-xs text-slate-800 leading-snug font-medium">
                       {intervencionPedagogica.mensaje || "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la clase."}
                     </p>
-                    {intervencionPedagogica.sugerencia && (
-                      <p className="text-[11px] text-amber-900/90 font-medium italic">
-                        {intervencionPedagogica.sugerencia}
-                      </p>
-                    )}
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleCompletarIntervencion("volver_a_enfocarme")}
+                  onClick={() => handleCompletarIntervencion("entendido_volver_a_enfocarme")}
                   className="p-1 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-amber-100 transition-colors cursor-pointer shrink-0"
                   title="Cerrar aviso"
                 >
@@ -2961,23 +3000,23 @@ export default function AulaVirtual({
                 <button
                   type="button"
                   onClick={() => {
-                    handleCompletarIntervencion("consultar_tutor_ia");
+                    handleCompletarIntervencion("consultar_asesor_ia");
                     if (typeof window !== "undefined" && window.innerWidth < 768) {
                       abrirPestanaMovil("ia");
                     } else {
                       setPanelLateral("chat-gemini");
                     }
                   }}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer transition-all shadow-xs"
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer transition-all shadow-xs"
                 >
-                  Consultar al Tutor IA
+                  Consultar al Asesor IA
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleCompletarIntervencion("volver_a_enfocarme")}
-                  className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-[11px] font-bold cursor-pointer transition-all"
+                  onClick={() => handleCompletarIntervencion("entendido_volver_a_enfocarme")}
+                  className="px-3.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-[11px] font-bold cursor-pointer transition-all"
                 >
-                  Volver a enfocarme
+                  Entendido, volver a enfocarme
                 </button>
               </div>
             </div>

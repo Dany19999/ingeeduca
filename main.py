@@ -781,6 +781,37 @@ class SalaManager:
         }
         return sala["pantalla"]
 
+    def registrar_intervencion(self, aula_id: str, evento: dict) -> dict:
+        """Guarda intervenciones recientes en memoria (TTL 120s) para respaldo HTTP si el WS reconecta."""
+        sala = self.get_or_create_sala(aula_id)
+        if "intervenciones" not in sala:
+            sala["intervenciones"] = []
+        ev_id = str(evento.get("id") or evento.get("timestamp") or int(time.time() * 1000))
+        if not any(str(x.get("id")) == ev_id for x in sala["intervenciones"]):
+            sala["intervenciones"].append(evento)
+        ahora_ms = time.time() * 1000
+        sala["intervenciones"] = [
+            x for x in sala["intervenciones"]
+            if (ahora_ms - float(x.get("timestamp") or ahora_ms)) <= 120000
+        ][-20:]
+        return evento
+
+    def obtener_intervenciones_recientes(self, aula_id: str) -> list[dict]:
+        """Retorna intervenciones recientes (últimos 120s) de esta sala o salas vinculadas."""
+        ahora_ms = time.time() * 1000
+        vistos = set()
+        lista = []
+        for aid, s in list(self.salas.items()):
+            for ev in s.get("intervenciones", []):
+                ts = float(ev.get("timestamp") or 0)
+                if ahora_ms - ts <= 120000:
+                    eid = str(ev.get("id") or ts)
+                    if eid not in vistos:
+                        vistos.add(eid)
+                        lista.append(ev)
+        lista.sort(key=lambda x: float(x.get("timestamp") or 0))
+        return lista
+
     def obtener_estado(self, aula_id: str) -> dict:
         sala = self.get_or_create_sala(aula_id)
         self.limpiar_inactivos(aula_id)
@@ -799,7 +830,8 @@ class SalaManager:
             "aula_id": aula_id,
             "participantes": list(sala["participantes"].values()),
             "pantalla": pantalla_activa,
-            "mensajes": sala.get("mensajes", [])
+            "mensajes": sala.get("mensajes", []),
+            "intervenciones": self.obtener_intervenciones_recientes(aula_id)
         }
 
     async def broadcast(self, aula_id: str, message: dict, exclude: Optional[WebSocket] = None):
@@ -1045,6 +1077,26 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                 })
 
             elif tipo in ["INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE", "INTERVENCION_COMPLETADA"]:
+                # Normalizar formato estándar de intervención pedagógica explícita del docente
+                if tipo in ["INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE"]:
+                    est_nom = str(datos.get("estudiante_nombre") or datos.get("estudiante") or "").strip()
+                    est_id = datos.get("estudiante_id")
+                    datos = {
+                        **datos,
+                        "id": datos.get("id") or f"int_{int(time.time() * 1000)}",
+                        "tipo": "INTERVENCION_DOCENTE",
+                        "room_id": str(datos.get("room_id") or datos.get("aula_id") or aula_id).strip(),
+                        "aula_id": str(datos.get("aula_id") or datos.get("room_id") or aula_id).strip(),
+                        "estudiante_id": str(est_id) if est_id is not None else "",
+                        "estudiante_nombre": est_nom,
+                        "estudiante": est_nom,
+                        "docente_nombre": str(datos.get("docente_nombre") or datos.get("docente") or "Mg. Ing. Víctor Huamán").strip(),
+                        "titulo": str(datos.get("titulo") or "Micro-Pausa Pedagógica del Docente").strip(),
+                        "mensaje": str(datos.get("mensaje") or "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la sesión.").strip(),
+                        "timestamp": int(datos.get("timestamp") or time.time() * 1000)
+                    }
+                    sala_manager.registrar_intervencion(aula_id, datos)
+
                 # Retransmitir intervención pedagógica explícita del docente en tiempo real a sala y salas vinculadas
                 await sala_manager.broadcast(aula_id, datos)
                 for other_aid in list(sala_manager.active_websockets.keys()):
@@ -1368,11 +1420,28 @@ async def websocket_alertas(websocket: WebSocket, room_id: str):
                 await websocket.send_json({"tipo": "pong", "timestamp": time.time()})
                 continue
             elif tipo_msg in ["INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE"]:
-                await alerta_manager.broadcast(rid, datos)
-                await sala_manager.broadcast(rid, datos)
+                est_nom = str(datos.get("estudiante_nombre") or datos.get("estudiante") or "").strip()
+                est_id = datos.get("estudiante_id")
+                evento_ws = {
+                    **datos,
+                    "id": datos.get("id") or f"int_{int(time.time() * 1000)}",
+                    "tipo": "INTERVENCION_DOCENTE",
+                    "room_id": str(datos.get("room_id") or datos.get("aula_id") or rid).strip(),
+                    "aula_id": str(datos.get("aula_id") or datos.get("room_id") or rid).strip(),
+                    "estudiante_id": str(est_id) if est_id is not None else "",
+                    "estudiante_nombre": est_nom,
+                    "estudiante": est_nom,
+                    "docente_nombre": str(datos.get("docente_nombre") or datos.get("docente") or "Mg. Ing. Víctor Huamán").strip(),
+                    "titulo": str(datos.get("titulo") or "Micro-Pausa Pedagógica del Docente").strip(),
+                    "mensaje": str(datos.get("mensaje") or "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la sesión.").strip(),
+                    "timestamp": int(datos.get("timestamp") or time.time() * 1000)
+                }
+                sala_manager.registrar_intervencion(rid, evento_ws)
+                await alerta_manager.broadcast(rid, evento_ws)
+                await sala_manager.broadcast(rid, evento_ws)
                 for other_aid in list(sala_manager.active_websockets.keys()):
                     if other_aid != rid:
-                        await sala_manager.broadcast(other_aid, datos)
+                        await sala_manager.broadcast(other_aid, evento_ws)
             elif tipo_msg == "INTERVENCION_COMPLETADA":
                 db_conn = SessionLocal()
                 try:
@@ -1434,9 +1503,9 @@ async def _emitir_intervencion_docente_comun(room_id: str, payload: dict, db: Se
     if subtipo.upper() in ("INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE"):
         subtipo = "micro_pausa"
 
-    estudiante_nombre = str(payload.get("estudiante") or "").strip()
+    estudiante_nombre = str(payload.get("estudiante_nombre") or payload.get("estudiante") or "").strip()
     estudiante_id = payload.get("estudiante_id")
-    if not estudiante_nombre and estudiante_id is not None:
+    if not estudiante_nombre and estudiante_id is not None and str(estudiante_id).lower() != "todos":
         try:
             u = db.query(Usuario).filter(Usuario.id == int(estudiante_id)).first()
             if u:
@@ -1444,33 +1513,38 @@ async def _emitir_intervencion_docente_comun(room_id: str, payload: dict, db: Se
         except Exception:
             pass
 
-    docente_nombre = str(payload.get("docente_nombre") or payload.get("docente") or "Docente Titular").strip()
+    docente_nombre = str(payload.get("docente_nombre") or payload.get("docente") or "Mg. Ing. Víctor Huamán").strip()
     mensaje = str(
         payload.get("mensaje")
         or "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la sesión."
     ).strip()
-    titulo = str(payload.get("titulo") or "Micro-Pausa Pedagógica Sugerida").strip()
+    titulo = str(payload.get("titulo") or "Micro-Pausa Pedagógica del Docente").strip()
     sugerencia = str(
         payload.get("sugerencia")
-        or "Puedes consultar una duda rápida al Tutor IA o confirmar para volver a enfocarte."
+        or "Puedes consultar una duda rápida al Asesor IA o confirmar para volver a enfocarte."
     ).strip()
 
+    now_ms = int(time.time() * 1000)
     evento = {
         **payload,
+        "id": payload.get("id") or f"int_{now_ms}",
         "tipo": "INTERVENCION_DOCENTE",
         "subtipo": subtipo,
         "motivo": payload.get("motivo") or subtipo,
+        "room_id": rid,
         "aula_id": rid,
-        "estudiante_id": estudiante_id,
+        "estudiante_id": str(estudiante_id) if estudiante_id is not None else "",
+        "estudiante_nombre": estudiante_nombre,
         "estudiante": estudiante_nombre,
         "docente_nombre": docente_nombre,
         "titulo": titulo,
         "mensaje": mensaje,
         "sugerencia": sugerencia,
         "origen": "docente",
-        "timestamp": int(time.time() * 1000)
+        "timestamp": now_ms
     }
 
+    sala_manager.registrar_intervencion(rid, evento)
     await alerta_manager.broadcast(rid, evento)
     await sala_manager.broadcast(rid, evento)
     for other_aid in list(sala_manager.active_websockets.keys()):
@@ -1479,6 +1553,13 @@ async def _emitir_intervencion_docente_comun(room_id: str, payload: dict, db: Se
     if rid != "AULA-101":
         await alerta_manager.broadcast("AULA-101", evento)
     return evento
+
+
+@app.get("/api/aulas/{room_id}/intervenciones-pendientes")
+def obtener_intervenciones_pendientes_aula(room_id: str):
+    """Respaldo HTTP de polling para estudiantes web si el WebSocket se reconectó."""
+    rid = str(room_id).strip()
+    return {"ok": True, "room_id": rid, "intervenciones": sala_manager.obtener_intervenciones_recientes(rid)}
 
 
 @app.post("/api/aulas/{room_id}/intervenir")
