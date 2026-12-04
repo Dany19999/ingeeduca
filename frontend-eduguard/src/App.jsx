@@ -206,7 +206,11 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    const temaGuardado = localStorage.getItem("ingeeduca_theme");
     localStorage.clear();
+    if (temaGuardado) {
+      localStorage.setItem("ingeeduca_theme", temaGuardado);
+    }
     setUsuarioActivo(null);
   };
 

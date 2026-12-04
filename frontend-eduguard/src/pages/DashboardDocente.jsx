@@ -45,6 +45,7 @@ const AulaVirtual = lazy(() => import("../components/AulaVirtual.jsx"));
 import ChatEnVivo from "../components/ChatEnVivo.jsx";
 import ChatAgent from "../components/ChatAgent.jsx";
 import FichaTecnicaModal from "../components/FichaTecnicaModal.jsx";
+import ThemeToggleButton from "../components/ThemeToggleButton.jsx";
 
 export default function DashboardDocente({
   usuarioActivo,
@@ -1571,6 +1572,7 @@ export default function DashboardDocente({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <ThemeToggleButton />
             {clasesActivas.length > 0 && seccionActiva !== "monitoreo" && (
               <button
                 onClick={() => setClaseEnVivoActiva(clasesActivas[0])}

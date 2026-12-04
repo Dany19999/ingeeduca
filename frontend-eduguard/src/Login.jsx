@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import heroImg from "./assets/image.png";
 import { API_URL } from "./config/api.js";
+import ThemeToggleButton from "./components/ThemeToggleButton.jsx";
 
 export default function Login({ onLoginSuccess }) {
   const [modo, setModo] = useState("login"); // 'login' | 'registro'
@@ -153,6 +154,10 @@ export default function Login({ onLoginSuccess }) {
 
   return (
     <div className="min-h-screen w-full flex items-center justify-center p-4 sm:p-6 lg:p-8 bg-gradient-to-br from-slate-50 via-slate-100/70 to-indigo-50/40 font-sans text-slate-800 relative overflow-hidden">
+      {/* Botón global de Tema Claro / Oscuro */}
+      <div className="fixed top-4 right-4 z-50">
+        <ThemeToggleButton />
+      </div>
       {/* Luces ambientales suaves */}
       <div className="absolute top-[-10%] left-[-5%] w-[500px] h-[500px] bg-emerald-500/8 rounded-full blur-[130px] pointer-events-none" />
       <div className="absolute bottom-[-10%] right-[-5%] w-[500px] h-[500px] bg-indigo-500/6 rounded-full blur-[130px] pointer-events-none" />

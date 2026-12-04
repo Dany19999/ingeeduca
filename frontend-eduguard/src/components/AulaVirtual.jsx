@@ -46,6 +46,7 @@ import {
 import ChatAgent from "./ChatAgent.jsx";
 import ChatEnVivo from "./ChatEnVivo.jsx";
 import FichaTecnicaModal from "./FichaTecnicaModal.jsx";
+import ThemeToggleButton from "./ThemeToggleButton.jsx";
 
 export default function AulaVirtual({
   rol = "estudiante", // "docente" o "estudiante"
@@ -2358,6 +2359,8 @@ export default function AulaVirtual({
               <span className="text-[11px] pr-1">Galería</span>
             </button>
           </div>
+
+          <ThemeToggleButton compact />
 
           <div className="flex items-center gap-1.5 text-slate-700 text-xs font-mono bg-slate-100 px-2.5 py-1 rounded-xl border border-slate-200">
             <Clock size={13} className="text-emerald-600" />

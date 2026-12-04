@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
@@ -257,4 +258,254 @@
 
 .cursor-blink {
   animation: blinkCursor 0.9s infinite;
+}
+
+
+/* ============================================================================
+   TEMA OSCURO GLOBAL INGEEDUCA (OBSIDIAN DARK MODE)
+   Activado mediante <html class="dark"> y persistido en localStorage
+   ============================================================================ */
+html.dark {
+  background-color: #070b14;
+  color: #f1f5f9;
+}
+
+html.dark body {
+  background-color: #070b14;
+  color: #e2e8f0;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-color: #0f172a;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* Superficies y contenedores principales */
+html.dark .card-obsidian {
+  background: #0f172a !important;
+  border-color: #1e293b !important;
+  box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.45);
+}
+
+html.dark .card-obsidian:hover {
+  border-color: #334155 !important;
+}
+
+html.dark .card-obsidian-subtle {
+  background: #131c31 !important;
+  border-color: #1e293b !important;
+}
+
+html.dark .card-obsidian-subtle:hover {
+  background: #1e293b !important;
+  border-color: #334155 !important;
+}
+
+html.dark .btn-obsidian {
+  background: #1e293b !important;
+  color: #e2e8f0 !important;
+  border-color: #334155 !important;
+}
+
+html.dark .btn-obsidian:hover {
+  background: #273449 !important;
+  border-color: #475569 !important;
+  color: #ffffff !important;
+}
+
+/* Fondos claros mapeados a paleta Obsidian */
+html.dark .bg-white {
+  background-color: #0f172a !important;
+}
+
+html.dark .bg-white\/95,
+html.dark .bg-white\/90,
+html.dark .bg-white\/85,
+html.dark .bg-white\/80 {
+  background-color: rgba(15, 23, 42, 0.94) !important;
+}
+
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-50\/50,
+html.dark .bg-slate-50\/80 {
+  background-color: #0b1120 !important;
+}
+
+html.dark .bg-slate-100,
+html.dark .bg-slate-100\/80,
+html.dark .bg-slate-100\/70 {
+  background-color: #1e293b !important;
+}
+
+html.dark .bg-slate-200 {
+  background-color: #334155 !important;
+}
+
+/* Gradientes claros de fondo (Login, AulaVirtual temas claros, etc.) */
+html.dark .from-slate-50,
+html.dark .from-slate-100 {
+  --tw-gradient-from: #070b14 !important;
+  --tw-gradient-via: #0b1120 !important;
+  --tw-gradient-to: #0f172a !important;
+}
+
+/* Bordes oscuros nítidos */
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-200\/90,
+html.dark .border-slate-200\/80,
+html.dark .border-slate-300 {
+  border-color: #1e293b !important;
+}
+
+html.dark .divide-slate-100 > :not(:last-child),
+html.dark .divide-slate-200 > :not(:last-child) {
+  border-color: #1e293b !important;
+}
+
+/* Tipografía con alto contraste */
+html.dark .text-slate-900,
+html.dark .text-slate-800 {
+  color: #f1f5f9 !important;
+}
+
+html.dark .text-slate-700 {
+  color: #cbd5e1 !important;
+}
+
+html.dark .text-slate-600 {
+  color: #94a3b8 !important;
+}
+
+html.dark .text-slate-500 {
+  color: #94a3b8 !important;
+}
+
+/* Hovers en modo oscuro */
+html.dark .hover\:bg-slate-50:hover,
+html.dark .hover\:bg-slate-100:hover,
+html.dark .hover\:bg-slate-100\/80:hover,
+html.dark .hover\:bg-slate-200:hover {
+  background-color: #1e293b !important;
+}
+
+html.dark .hover\:text-slate-900:hover {
+  color: #ffffff !important;
+}
+
+/* Inputs, Textareas y Selects */
+html.dark input:not([type="checkbox"]):not([type="radio"]),
+html.dark textarea,
+html.dark select {
+  background-color: #0b1120 !important;
+  color: #f1f5f9 !important;
+  border-color: #334155 !important;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #64748b !important;
+}
+
+/* Badges y etiquetas de estado en tonos joya traslúcidos */
+html.dark .badge-optimal,
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/90,
+html.dark .bg-emerald-50\/80,
+html.dark .bg-emerald-50\/70,
+html.dark .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+  border-color: rgba(16, 185, 129, 0.32) !important;
+}
+
+html.dark .text-emerald-700,
+html.dark .text-emerald-800,
+html.dark .text-emerald-900 {
+  color: #34d399 !important;
+}
+
+html.dark .bg-teal-50,
+html.dark .bg-teal-100 {
+  background-color: rgba(20, 184, 166, 0.14) !important;
+  border-color: rgba(20, 184, 166, 0.32) !important;
+}
+
+html.dark .text-teal-700,
+html.dark .text-teal-800 {
+  color: #2dd4bf !important;
+}
+
+html.dark .badge-warning,
+html.dark .badge-amber,
+html.dark .bg-amber-50,
+html.dark .bg-amber-100 {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+  border-color: rgba(245, 158, 11, 0.34) !important;
+}
+
+html.dark .text-amber-700,
+html.dark .text-amber-800 {
+  color: #fbbf24 !important;
+}
+
+html.dark .badge-danger,
+html.dark .bg-rose-50,
+html.dark .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.14) !important;
+  border-color: rgba(244, 63, 94, 0.34) !important;
+}
+
+html.dark .text-rose-700,
+html.dark .text-rose-800 {
+  color: #fb7185 !important;
+}
+
+html.dark .bg-blue-50,
+html.dark .bg-indigo-50,
+html.dark .bg-sky-50,
+html.dark .bg-sky-100 {
+  background-color: rgba(59, 130, 246, 0.15) !important;
+  border-color: rgba(96, 165, 250, 0.32) !important;
+}
+
+html.dark .text-blue-700,
+html.dark .text-indigo-700,
+html.dark .text-sky-700,
+html.dark .text-sky-800 {
+  color: #60a5fa !important;
+}
+
+html.dark .badge-cyan,
+html.dark .bg-cyan-50 {
+  background-color: rgba(6, 182, 212, 0.15) !important;
+  border-color: rgba(34, 211, 238, 0.32) !important;
+}
+
+html.dark .text-cyan-700,
+html.dark .text-cyan-800 {
+  color: #22d3ee !important;
+}
+
+/* Botones oscuros activos resaltan nítidos sobre fondo Obsidian */
+html.dark .bg-slate-900 {
+  background-color: #020617 !important;
+  border-color: #334155 !important;
+}
+
+/* Sombras más limpias en dark mode */
+html.dark .shadow-slate-200\/70,
+html.dark .shadow-sm,
+html.dark .shadow-md,
+html.dark .shadow-lg,
+html.dark .shadow-xl {
+  --tw-shadow-color: rgba(0, 0, 0, 0.5) !important;
 }

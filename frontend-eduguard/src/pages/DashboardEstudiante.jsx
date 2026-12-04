@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 const AulaVirtual = lazy(() => import("../components/AulaVirtual.jsx"));
 import ErrorBoundary from "../components/ErrorBoundary.jsx";
+import ThemeToggleButton from "../components/ThemeToggleButton.jsx";
 
 export default function DashboardEstudiante({
   usuarioActivo,
@@ -521,6 +522,10 @@ export default function DashboardEstudiante({
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
               Conexión Estable
             </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <ThemeToggleButton />
           </div>
         </header>
 
