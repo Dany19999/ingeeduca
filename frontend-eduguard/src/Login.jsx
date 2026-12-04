@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Mail,
   Lock,
@@ -31,8 +31,80 @@ export default function Login({ onLoginSuccess }) {
   const [password, setPassword] = useState("password123");
   const [mostrarPassword, setMostrarPassword] = useState(false);
   const [cargando, setCargando] = useState(false);
+  const [textoCargando, setTextoCargando] = useState("Ingresando...");
+  const [estadoServidor, setEstadoServidor] = useState("conectando"); // 'conectando' | 'listo' | 'despertando'
   const [error, setError] = useState("");
   const [mensajeExito, setMensajeExito] = useState("");
+
+  // Pre-calentar backend en Render y precargar módulos de dashboard apenas abre el Login
+  useEffect(() => {
+    let activo = true;
+    const avisoLento = setTimeout(() => {
+      if (activo) {
+        setEstadoServidor((prev) => (prev === "conectando" ? "despertando" : prev));
+      }
+    }, 2500);
+
+    const precalentar = async () => {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 35000);
+        const res = await fetch(`${API_URL}/`, { method: "GET", signal: ctrl.signal });
+        clearTimeout(t);
+        if (activo && res.ok) {
+          setEstadoServidor("listo");
+        }
+      } catch {
+        if (activo) setEstadoServidor("despertando");
+      }
+    };
+
+    precalentar();
+
+    // Precarga silenciosa de dashboards para entrada instantánea tras autenticar
+    const prefetchTimer = setTimeout(() => {
+      import("./pages/DashboardDocente.jsx").catch(() => {});
+      import("./pages/DashboardEstudiante.jsx").catch(() => {});
+    }, 350);
+
+    return () => {
+      activo = false;
+      clearTimeout(avisoLento);
+      clearTimeout(prefetchTimer);
+    };
+  }, []);
+
+  // Fetch autenticado con timeout seguro y 1 reintento automático ante arranque en frío (502/503/504)
+  const fetchAuthConReintento = async (url, payload) => {
+    for (let intento = 0; intento < 2; intento++) {
+      const ctrl = new AbortController();
+      const timeoutId = setTimeout(() => ctrl.abort(), 28000);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: ctrl.signal
+        });
+        clearTimeout(timeoutId);
+        if ((res.status === 502 || res.status === 503 || res.status === 504) && intento === 0) {
+          setTextoCargando("Despertando servidor, reintentando...");
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        clearTimeout(timeoutId);
+        if (intento === 0 && err.name !== "AbortError") {
+          setTextoCargando("Reconectando con el servidor...");
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error("El servidor tardó demasiado en responder. Intenta nuevamente.");
+  };
 
   const cambiarModo = (nuevoModo) => {
     setModo(nuevoModo);
@@ -71,17 +143,17 @@ export default function Login({ onLoginSuccess }) {
       }
 
       setCargando(true);
+      setTextoCargando("Creando cuenta...");
+      const timerAviso = setTimeout(() => {
+        setTextoCargando("Despertando servidor en la nube...");
+      }, 3500);
       try {
-        const res = await fetch(`${API_URL}/api/v1/auth/register`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            nombre: nombre.trim(),
-            email: email.trim().toLowerCase(),
-            password,
-            rol,
-            especialidad: especialidad.trim() || "Ingeniería Civil"
-          })
+        const res = await fetchAuthConReintento(`${API_URL}/api/v1/auth/register`, {
+          nombre: nombre.trim(),
+          email: email.trim().toLowerCase(),
+          password,
+          rol,
+          especialidad: especialidad.trim() || "Ingeniería Civil"
         });
 
         const data = await res.json().catch(() => ({}));
@@ -89,19 +161,21 @@ export default function Login({ onLoginSuccess }) {
           throw new Error(data.detail || "Error al registrar la cuenta.");
         }
 
-        setMensajeExito("¡Cuenta registrada exitosamente en la base de datos! Conectando...");
+        setEstadoServidor("listo");
+        setMensajeExito("¡Cuenta registrada! Ingresando...");
         localStorage.setItem("token", data.access_token);
         localStorage.setItem("usuario", JSON.stringify(data));
-        setTimeout(() => {
-          onLoginSuccess(data);
-        }, 900);
+        onLoginSuccess(data);
       } catch (err) {
-        if (err.message.includes("Failed to fetch") || err.name === "TypeError") {
+        if (err.name === "AbortError") {
+          setError("El servidor tardó en despertar. Haz clic nuevamente para entrar al instante.");
+        } else if (err.message.includes("Failed to fetch") || err.name === "TypeError") {
           setError(`No se pudo conectar con el servidor backend (${API_URL}). Verifica tu conexión o el estado del servicio.`);
         } else {
           setError(err.message || "Error al registrar la cuenta.");
         }
       } finally {
+        clearTimeout(timerAviso);
         setCargando(false);
       }
     } else {
@@ -112,15 +186,15 @@ export default function Login({ onLoginSuccess }) {
       }
 
       setCargando(true);
+      setTextoCargando("Ingresando...");
+      const timerAviso = setTimeout(() => {
+        setTextoCargando("Despertando servidor en la nube...");
+      }, 3500);
       try {
-        const res = await fetch(`${API_URL}/api/v1/auth/login`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            email: email.trim().toLowerCase(),
-            password,
-            rol
-          })
+        const res = await fetchAuthConReintento(`${API_URL}/api/v1/auth/login`, {
+          email: email.trim().toLowerCase(),
+          password,
+          rol
         });
 
         const data = await res.json().catch(() => ({}));
@@ -128,16 +202,20 @@ export default function Login({ onLoginSuccess }) {
           throw new Error(data.detail || "Credenciales incorrectas.");
         }
 
+        setEstadoServidor("listo");
         localStorage.setItem("token", data.access_token);
         localStorage.setItem("usuario", JSON.stringify(data));
         onLoginSuccess(data);
       } catch (err) {
-        if (err.message.includes("Failed to fetch") || err.name === "TypeError") {
+        if (err.name === "AbortError") {
+          setError("El servidor estaba iniciando. Haz clic nuevamente para ingresar rápido.");
+        } else if (err.message.includes("Failed to fetch") || err.name === "TypeError") {
           setError(`No se pudo conectar con el servidor backend (${API_URL}). Verifica tu conexión o el estado del servicio.`);
         } else {
           setError(err.message || "Error de autenticación.");
         }
       } finally {
+        clearTimeout(timerAviso);
         setCargando(false);
       }
     }
@@ -237,9 +315,25 @@ export default function Login({ onLoginSuccess }) {
           <div>
             {/* Selector de Modo: Login vs Registro */}
             <div className="flex items-center justify-between mb-4">
-              <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                Base de Datos Activa
+              <span className={`text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 ${
+                estadoServidor === "listo"
+                  ? "text-emerald-700"
+                  : estadoServidor === "despertando"
+                  ? "text-amber-700"
+                  : "text-slate-600"
+              }`}>
+                <span className={`w-2 h-2 rounded-full animate-pulse ${
+                  estadoServidor === "listo"
+                    ? "bg-emerald-500"
+                    : estadoServidor === "despertando"
+                    ? "bg-amber-500"
+                    : "bg-slate-400"
+                }`} />
+                {estadoServidor === "listo"
+                  ? "Servidor Listo"
+                  : estadoServidor === "despertando"
+                  ? "Iniciando Servidor..."
+                  : "Conectando..."}
               </span>
               <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 px-2.5 py-0.5 rounded-md border border-emerald-200">
                 SQLAlchemy • JWT
@@ -426,10 +520,10 @@ export default function Login({ onLoginSuccess }) {
               >
                 <span>
                   {cargando
-                    ? "Procesando en Base de Datos..."
+                    ? textoCargando
                     : modo === "login"
                     ? "Ingresar a la Plataforma"
-                    : "Crear Cuenta en Base de Datos"}
+                    : "Crear Cuenta"}
                 </span>
                 <ArrowRight size={15} />
               </button>

@@ -71,8 +71,12 @@ else:
 
 engine = create_engine(
     DATABASE_URL,
+    pool_size=10,
+    max_overflow=20,
+    pool_timeout=15,
     pool_pre_ping=True,
-    pool_recycle=3600,
+    pool_recycle=240,
+    connect_args={"connect_timeout": 8},
     echo=False
 )
 
@@ -91,8 +95,8 @@ JWT_EXPIRATION_HOURS = 24
 
 
 def hashear_password(password: str) -> str:
-    """Genera hash Bcrypt seguro con sal aleatoria (12 rounds)."""
-    salt = bcrypt.gensalt(rounds=12)
+    """Genera hash Bcrypt seguro con sal aleatoria (10 rounds: estándar rápido OWASP)."""
+    salt = bcrypt.gensalt(rounds=10)
     return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
 
 
@@ -156,6 +160,13 @@ def inicializar_base_datos():
             db.commit()
         except Exception:
             db.rollback()
+
+        # Vía rápida: si las semillas principales ya existen, evitar consultas extra en arranque en frío
+        total_usuarios = db.query(Usuario.id).limit(2).count()
+        total_clases = db.query(Clase.id).limit(2).count()
+        if total_usuarios >= 2 and total_clases >= 2:
+            print("[PostgreSQL]: Base de datos lista (arranque rápido).")
+            return
         # 1. Semilla Docente
         docente = db.query(Usuario).filter(Usuario.email == "docente@ingeeduca.edu.pe").first()
         if not docente:

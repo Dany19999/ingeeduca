@@ -41,14 +41,19 @@ export default function App() {
   // Telemetría en tiempo real de los estudiantes conectados (Persistido en PostgreSQL)
   const [estudiantesConectados, setEstudiantesConectados] = useState([]);
 
-  // Cargar clases y telemetría de estudiantes desde la base de datos PostgreSQL (con polling continuo)
+  // Cargar clases y telemetría SOLO después de iniciar sesión (evita saturar la BD y ralentizar el Login)
   useEffect(() => {
+    if (!usuarioActivo) return;
+    let cancelado = false;
+
     const cargarDatos = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const [resClases, resEstudiantes] = await Promise.all([
           fetch(`${API_URL}/api/clases`),
           fetch(`${API_URL}/api/estudiantes/conectados`)
         ]);
+        if (cancelado) return;
         if (resClases.ok) {
           const dataClases = await resClases.json();
           setClasesActivas(Array.isArray(dataClases) ? dataClases : []);
@@ -63,9 +68,12 @@ export default function App() {
     };
 
     cargarDatos();
-    const intervaloPolling = setInterval(cargarDatos, 3000);
-    return () => clearInterval(intervaloPolling);
-  }, []);
+    const intervaloPolling = setInterval(cargarDatos, 10000);
+    return () => {
+      cancelado = true;
+      clearInterval(intervaloPolling);
+    };
+  }, [usuarioActivo]);
 
   // Manejar creación de nueva clase por el Docente (Persistida en PostgreSQL)
   const handleCrearClase = async (nuevaClase) => {

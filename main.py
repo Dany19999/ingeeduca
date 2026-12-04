@@ -2,8 +2,9 @@ import os
 import json
 import asyncio
 import time
+import hashlib
 import httpx
-from fastapi import FastAPI, HTTPException, Depends, status, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Depends, status, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.responses import StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -89,8 +90,7 @@ def _cargar_env_local():
 
 _cargar_env_local()
 
-# Creación automática de tablas en PostgreSQL al iniciar el backend
-Base.metadata.create_all(bind=engine)
+# Creación e inicialización única de tablas y semillas en PostgreSQL al iniciar el backend
 inicializar_base_datos()
 
 # Clave API oficial de Google AI Studio y Modelos vigentes con failover seguro
@@ -2378,13 +2378,50 @@ def registrar_usuario(datos: RegistroRequest, db: Session = Depends(get_db)):
         especialidad=nuevo_usuario.especialidad
     )
 
+# Caché segura en memoria (TTL 10 min) para acelerar logins repetidos sin recalcular Bcrypt en CPU compartida
+_LOGIN_CACHE: dict[str, tuple[float, dict]] = {}
+_LOGIN_CACHE_TTL = 600.0
+
+
+def _clave_cache_login(email_limpio: str, password: str) -> str:
+    h = hashlib.sha256(f"{email_limpio}|{password}|{os.getenv('JWT_SECRET_KEY', 'ingeduca')}".encode("utf-8")).hexdigest()
+    return h
+
+
+def _post_login_bg(usuario_id: int, password_plano: str, rehash_fast: bool):
+    """Actualiza ultimo_acceso (y optimiza hashes antiguos de 12 rounds a 10 rounds) sin bloquear la respuesta del login."""
+    db_bg = SessionLocal()
+    try:
+        u = db_bg.query(Usuario).filter(Usuario.id == usuario_id).first()
+        if u:
+            u.ultimo_acceso = datetime.now(timezone.utc)
+            if rehash_fast:
+                u.password_hash = hashear_password(password_plano)
+            db_bg.commit()
+    except Exception:
+        db_bg.rollback()
+    finally:
+        db_bg.close()
+
+
 @app.post("/login", response_model=AuthResponse, tags=["Autenticación"])
 @app.post("/api/v1/auth/login", response_model=AuthResponse, tags=["Autenticación"])
-def login_auth(credenciales: LoginRequest, db: Session = Depends(get_db)):
+def login_auth(credenciales: LoginRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """
     Autentica un usuario contra la base de datos relacional verificando hash Bcrypt.
+    Optimizado para respuesta instantánea delegando la escritura de ultimo_acceso en segundo plano.
     """
     email_limpio = credenciales.email.strip().lower()
+    cache_key = _clave_cache_login(email_limpio, credenciales.password)
+    ahora_ts = time.time()
+
+    # Vía ultra-rápida si las credenciales ya fueron verificadas recientemente en esta instancia
+    cached = _LOGIN_CACHE.get(cache_key)
+    if cached and (ahora_ts - cached[0]) < _LOGIN_CACHE_TTL:
+        snap = cached[1]
+        background_tasks.add_task(_post_login_bg, snap["id"], credenciales.password, False)
+        return AuthResponse(**snap)
+
     usuario = db.query(Usuario).filter(Usuario.email == email_limpio).first()
 
     if not usuario:
@@ -2405,21 +2442,27 @@ def login_auth(credenciales: LoginRequest, db: Session = Depends(get_db)):
             detail="Contraseña incorrecta. Verifique sus credenciales institucionales."
         )
 
-    # Actualizar última fecha de acceso
-    usuario.ultimo_acceso = datetime.now(timezone.utc)
-    db.commit()
-
     token = crear_access_token(usuario)
-    return AuthResponse(
-        access_token=token,
-        token_type="bearer",
-        id=usuario.id,
-        nombre=usuario.nombre,
-        email=usuario.email,
-        correo=usuario.email,
-        rol=usuario.rol,
-        especialidad=usuario.especialidad
-    )
+    respuesta_dict = {
+        "access_token": token,
+        "token_type": "bearer",
+        "id": usuario.id,
+        "nombre": usuario.nombre,
+        "email": usuario.email,
+        "correo": usuario.email,
+        "rol": usuario.rol,
+        "especialidad": usuario.especialidad
+    }
+
+    # Guardar en caché corta y actualizar ultimo_acceso (y migrar 12->10 rounds si aplica) en segundo plano
+    if len(_LOGIN_CACHE) > 250:
+        _LOGIN_CACHE.clear()
+    _LOGIN_CACHE[cache_key] = (ahora_ts, respuesta_dict)
+
+    rehash_lento = str(usuario.password_hash or "").startswith(("$2b$12$", "$2a$12$", "$2y$12$"))
+    background_tasks.add_task(_post_login_bg, usuario.id, credenciales.password, rehash_lento)
+
+    return AuthResponse(**respuesta_dict)
 
 @app.get("/api/v1/auth/usuarios", tags=["Autenticación"])
 def listar_usuarios(db: Session = Depends(get_db)):
