@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from database import (
     inicializar_base_datos,
@@ -449,7 +449,7 @@ def registrar_metrica_atencion(req: MetricaAtencionRequest, db: Session = Depend
     emocion_str = (req.emocion or "feliz").strip().lower()
     if "distra" in emocion_str:
         estado_calc = "distraido"
-    elif "triste" in emocion_str or "fatiga" in emocion_str:
+    elif "fatiga" in emocion_str or "somnol" in emocion_str:
         estado_calc = "fatiga"
     else:
         estado_calc = "concentrado"
@@ -1240,6 +1240,16 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                     except Exception:
                         pass
 
+            elif tipo in ["alerta_incidente", "INCIDENTE_CONDUCTA"]:
+                # Procesar alerta con cooldown de 60s en PostgreSQL y retransmitir solo si no es duplicada
+                db_local = SessionLocal()
+                try:
+                    await procesar_alerta_incidente(aula_id, datos, db_local)
+                except Exception as err_inc:
+                    print(f"[WS Aula Alerta Incidente]: {err_inc}")
+                finally:
+                    db_local.close()
+
             else:
                 # Retransmitir cualquier otro evento a los clientes de la sala
                 await sala_manager.broadcast(aula_id, datos)
@@ -1324,18 +1334,70 @@ class ConnectionManager:
 
 alerta_manager = ConnectionManager()
 
+ALERTA_COOLDOWN_SEGUNDOS = 60
+_alerta_cooldown_mem: dict[tuple[str, str, str], float] = {}
+
+
+def _utc_aware(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normaliza datetimes (naive en SQLite / tz-aware en PostgreSQL) a UTC."""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _extraer_estudiante_id_metricas(metricas_raw) -> Optional[str]:
+    if not metricas_raw:
+        return None
+    try:
+        obj = json.loads(metricas_raw) if isinstance(metricas_raw, str) else metricas_raw
+        if isinstance(obj, dict):
+            eid = obj.get("estudiante_id")
+            if eid is not None and str(eid).strip() != "":
+                return str(eid).strip()
+    except Exception:
+        pass
+    return None
+
 
 async def procesar_alerta_incidente(room_id: str, datos: dict, db: Session) -> dict:
-    """Registra la alerta en PostgreSQL (tabla incidentes) y retransmite inmediatamente por broadcast a la sala."""
-    rid = str(room_id or datos.get("aula_id") or "AULA-101").strip()
-    estudiante = str(datos.get("estudiante") or datos.get("alumno") or "Estudiante Aula").strip()
-    incidente_desc = str(datos.get("incidente") or datos.get("descripcion") or "Fatiga detectada por Visión IA").strip()
+    """Registra la alerta en PostgreSQL (tabla incidentes) respetando un cooldown de 60s
+    por (estudiante_id, room_id, tipo_incidente) para evitar duplicados de Fatiga/Distraído."""
+    rid = str(room_id or datos.get("room_id") or datos.get("aula_id") or "AULA-101").strip()
 
-    # Clasificación del tipo de incidente
-    tipo_inc = datos.get("tipo_incidente")
+    metricas_in = datos.get("metricas")
+    metricas_dict = dict(metricas_in) if isinstance(metricas_in, dict) else {}
+
+    est_id_raw = datos.get("estudiante_id")
+    if est_id_raw is None:
+        est_id_raw = metricas_dict.get("estudiante_id")
+    estudiante_id_str = str(est_id_raw).strip() if est_id_raw is not None and str(est_id_raw).strip() != "" else ""
+
+    estudiante = str(datos.get("estudiante") or datos.get("estudiante_nombre") or datos.get("alumno") or "").strip()
+    if (not estudiante or estudiante.lower() in ("estudiante", "estudiante aula")) and estudiante_id_str.isdigit():
+        try:
+            u_est = db.query(Usuario).filter(Usuario.id == int(estudiante_id_str)).first()
+            if u_est and u_est.nombre:
+                estudiante = u_est.nombre.strip()
+        except Exception:
+            pass
+    if not estudiante:
+        estudiante = "Estudiante Aula"
+
+    if not estudiante_id_str and estudiante != "Estudiante Aula":
+        try:
+            u_by_name = db.query(Usuario).filter(Usuario.nombre.ilike(estudiante)).first()
+            if u_by_name:
+                estudiante_id_str = str(u_by_name.id)
+        except Exception:
+            pass
+
+    incidente_desc = str(datos.get("incidente") or datos.get("descripcion") or "Fatiga detectada").strip()
+
+    # Clasificación estricta del tipo de incidente (triste NO equivale a fatiga)
+    tipo_inc = str(datos.get("tipo_incidente") or "").strip().lower()
     if not tipo_inc:
         desc_l = (incidente_desc + " " + str(datos.get("tipo", ""))).lower()
-        if any(k in desc_l for k in ["fatiga", "sueño", "cansancio", "ojos", "triste", "somnolencia"]):
+        if any(k in desc_l for k in ["fatiga", "sueño", "cansancio", "ojos", "somnolencia", "bostezo"]):
             tipo_inc = "fatiga"
         elif any(k in desc_l for k in ["distra", "mirada", "desatenc"]):
             tipo_inc = "distraccion"
@@ -1346,11 +1408,86 @@ async def procesar_alerta_incidente(room_id: str, datos: dict, db: Session) -> d
         else:
             tipo_inc = "fatiga"
 
+    # Cooldown de 60 segundos para evitar alertas duplicadas de "Fatiga detectada" o "Distraído"
+    # para el mismo estudiante_id y room_id
+    if tipo_inc in ("fatiga", "distraccion"):
+        ahora_ts = time.time()
+        est_norm = estudiante.strip().lower()
+        est_key = estudiante_id_str.lower() if estudiante_id_str else est_norm
+        mem_key = (rid.lower(), est_key, tipo_inc)
+
+        # Limpieza periódica del caché en memoria
+        if len(_alerta_cooldown_mem) > 500:
+            expirados = [k for k, ts in _alerta_cooldown_mem.items() if ahora_ts - ts > ALERTA_COOLDOWN_SEGUNDOS * 2]
+            for k in expirados:
+                _alerta_cooldown_mem.pop(k, None)
+
+        ultimo_ts_mem = _alerta_cooldown_mem.get(mem_key, 0.0)
+        en_cooldown_mem = (ahora_ts - ultimo_ts_mem) < ALERTA_COOLDOWN_SEGUNDOS
+
+        # Verificación directa en PostgreSQL en los últimos 60 segundos
+        ahora_dt = ahora_utc()
+        ventana_inicio = ahora_dt - timedelta(seconds=ALERTA_COOLDOWN_SEGUNDOS)
+        recientes = (
+            db.query(IncidenteAula)
+            .filter(
+                IncidenteAula.aula_id == rid,
+                IncidenteAula.tipo_incidente == tipo_inc,
+                IncidenteAula.creado_en >= ventana_inicio
+            )
+            .order_by(IncidenteAula.creado_en.desc())
+            .limit(25)
+            .all()
+        )
+
+        duplicada_bd = None
+        for inc_prev in recientes:
+            creado_prev = _utc_aware(inc_prev.creado_en)
+            if creado_prev and (ahora_dt - creado_prev).total_seconds() >= ALERTA_COOLDOWN_SEGUNDOS:
+                continue
+            prev_eid = _extraer_estudiante_id_metricas(inc_prev.metricas)
+            mismo_id = bool(estudiante_id_str and prev_eid and prev_eid.lower() == estudiante_id_str.lower())
+            mismo_nombre = (inc_prev.estudiante or "").strip().lower() == est_norm
+            if mismo_id or mismo_nombre:
+                duplicada_bd = inc_prev
+                break
+
+        if duplicada_bd is not None or en_cooldown_mem:
+            if duplicada_bd is not None:
+                _alerta_cooldown_mem[mem_key] = ahora_ts
+                base_dict = duplicada_bd.to_dict()
+            else:
+                base_dict = {
+                    "tipo": "INCIDENTE_CONDUCTA",
+                    "aula_id": rid,
+                    "room_id": rid,
+                    "estudiante_id": estudiante_id_str or None,
+                    "estudiante": estudiante,
+                    "tipo_incidente": tipo_inc,
+                    "incidente": incidente_desc
+                }
+            base_dict["room_id"] = rid
+            if estudiante_id_str:
+                base_dict["estudiante_id"] = estudiante_id_str
+            base_dict["duplicada"] = True
+            base_dict["cooldown_activo"] = True
+            base_dict["cooldown_segundos"] = ALERTA_COOLDOWN_SEGUNDOS
+            return base_dict
+
+        # Registrar marca de tiempo en memoria antes del commit para evitar carreras WS+REST
+        _alerta_cooldown_mem[mem_key] = ahora_ts
+
     severidad = str(datos.get("severidad", "ALTA")).upper()
     hora = str(datos.get("hora") or datetime.now().strftime("%H:%M:%S"))
     estado = str(datos.get("estado", "pendiente"))
-    metricas = datos.get("metricas")
-    metricas_str = json.dumps(metricas) if isinstance(metricas, dict) else (str(metricas) if metricas else None)
+
+    if estudiante_id_str:
+        metricas_dict["estudiante_id"] = estudiante_id_str
+    metricas_str = (
+        json.dumps(metricas_dict)
+        if metricas_dict
+        else (str(metricas_in) if metricas_in else None)
+    )
 
     # a) Persistencia en PostgreSQL
     nuevo_incidente = IncidenteAula(
@@ -1369,8 +1506,11 @@ async def procesar_alerta_incidente(room_id: str, datos: dict, db: Session) -> d
 
     # Payload estandarizado de evento
     payload = nuevo_incidente.to_dict()
+    payload["room_id"] = rid
+    if estudiante_id_str:
+        payload["estudiante_id"] = estudiante_id_str
 
-    # b) Retransmitir mediante broadcast inmediato a los clientes de la sala (app web + app móvil React Native)
+    # b) Retransmitir mediante broadcast inmediato a los clientes de la sala (app web + app móvil)
     await alerta_manager.broadcast(rid, payload)
 
     # También retransmitir al canal general de la sala si está activo
@@ -1490,10 +1630,12 @@ def listar_alertas_aula(room_id: str, db: Session = Depends(get_db)):
 
 @app.post("/api/aulas/{room_id}/alertas")
 async def emitir_alerta_rest(room_id: str, payload: dict, db: Session = Depends(get_db)):
-    """Endpoint REST para emitir una alerta, guardarla en PostgreSQL y retransmitirla vía WebSockets."""
+    """Endpoint REST para emitir una alerta, guardarla en PostgreSQL (con cooldown de 60s) y retransmitirla vía WebSockets."""
     rid = str(room_id).strip()
     alerta_dict = await procesar_alerta_incidente(rid, payload, db)
-    return {"status": "ok", "alerta": alerta_dict}
+    if alerta_dict.get("cooldown_activo"):
+        return {"status": "cooldown", "duplicada": True, "alerta": alerta_dict}
+    return {"status": "ok", "duplicada": False, "alerta": alerta_dict}
 
 
 async def _emitir_intervencion_docente_comun(room_id: str, payload: dict, db: Session):

@@ -52,17 +52,21 @@ const EMA_ALPHA = 2 / (5 + 1);
 const CALIBRATION_DURATION_MS = 2500;
 const DISTRACTED_HOLD_MS = 2500;
 const SAD_HOLD_MS = 2000;
+const FATIGUE_HOLD_MS = 6000; // 6 segundos continuos obligatorios antes de emitir "Fatiga detectada"
 
 /**
  * Motor biométrico facial 3D 100% real (MediaPipe FaceLandmarker + Blendshapes).
- * - Autocalibración automática de postura neutral durante 2.5s (funciona en celular vertical y laptop).
- * - Todas las desviaciones de mirada/cabeza son 100% relativas al baseline calibrado.
+ * - Autocalibración automática de postura neutral y apertura ocular personal (baselineEAR / 1 - eyeBlink)
+ *   durante 2.5s al iniciar cámara o pulsar "Recalibrar" (funciona en celular vertical y laptop).
+ * - Todas las desviaciones de mirada/cabeza y cierre ocular son 100% relativas al baseline calibrado.
  * - Suavizado exponencial EMA de 5 frames sobre landmarks/blendshapes reales.
  * - Clasificación estricta:
  *   • Atento: deltaYaw < 22° y deltaPitch < 20°, ojos abiertos -> 80% a 98%
  *   • Alegre: mouthSmile > 0.45 con mirada en clase -> 88% a 100%
  *   • Triste: mouthFrown > 0.40 y browInnerUp > 0.38 sostenido > 2.0s -> 45% a 65%
  *   • Distraído: deltaYaw >= 22° o deltaPitch >= 20° o rostro ausente sostenido > 2.5s -> 15% a 35%
+ *   • Fatiga: cierre ocular relativo (earActual < baselineEAR * 0.62 o eyeBlink > 0.65 relativo)
+ *     o bostezo sostenido (jawOpen > 0.60) continuo durante >= 6.0s -> 18% a 32%
  */
 export class FaceEmotionEngine {
   constructor() {
@@ -84,6 +88,10 @@ export class FaceEmotionEngine {
     this.sumYaw = 0;
     this.sumPitch = 0;
     this.sumEAR = 0;
+    this.sumEARAll = 0;
+    this.sumEyeOpen = 0;
+    this.sumEyeOpenAll = 0;
+    this.earCalSamples = 0;
     this.sumLookDown = 0;
     this.sumLookLeft = 0;
     this.sumLookRight = 0;
@@ -91,10 +99,12 @@ export class FaceEmotionEngine {
     this.sumFrown = 0;
     this.sumBrowInner = 0;
 
-    // Valores de postura neutral calibrados
+    // Valores de postura neutral y apertura ocular personal calibrados
     this.baselineYaw = 0;
     this.baselinePitch = 0;
-    this.baselineEAR = 0.28;
+    this.baselineEAR = 0.26;
+    this.baselineEyeOpen = 0.85;
+    this.baselineBlink = 0.15;
     this.baselineLookDown = 0.25;
     this.baselineLookLeft = 0.15;
     this.baselineLookRight = 0.15;
@@ -107,14 +117,15 @@ export class FaceEmotionEngine {
     this.ema = {
       yaw: 0,
       pitch: 0,
-      ear: 0.28,
+      ear: 0.26,
       lookDown: 0,
       lookLeft: 0,
       lookRight: 0,
       smile: 0,
       frown: 0,
       browInner: 0,
-      blink: 0
+      blink: 0,
+      jawOpen: 0
     };
 
     // Temporizadores reales de persistencia (ms)
@@ -122,6 +133,7 @@ export class FaceEmotionEngine {
     this.sadSinceMs = null;
     this.noFaceSinceMs = null;
     this.eyesClosedSinceMs = null;
+    this.yawnSinceMs = null;
     this.activeClass = "atento";
   }
 
@@ -177,7 +189,7 @@ export class FaceEmotionEngine {
   }
 
   getClassLabels() {
-    return ["atento", "distraido", "triste", "alegre"];
+    return ["atento", "distraido", "triste", "alegre", "fatiga"];
   }
 
   _updateEma(raw) {
@@ -198,6 +210,7 @@ export class FaceEmotionEngine {
     this.ema.frown = a * raw.frown + inv * this.ema.frown;
     this.ema.browInner = a * raw.browInner + inv * this.ema.browInner;
     this.ema.blink = a * raw.blink + inv * this.ema.blink;
+    this.ema.jawOpen = a * raw.jawOpen + inv * this.ema.jawOpen;
     return this.ema;
   }
 
@@ -229,13 +242,17 @@ export class FaceEmotionEngine {
     let bestClass = "atento";
     let atencionExacta = 92;
     let motivo = "Mirada centrada en clase";
-    let probs = { atento: 0.90, distraido: 0.03, triste: 0.03, alegre: 0.04 };
+    let probs = { atento: 0.90, distraido: 0.03, triste: 0.03, alegre: 0.03, fatiga: 0.01 };
     let deltaYaw = 0;
     let deltaPitch = 0;
+    let fatigaConfirmada = false;
+    let fatigaTipo = null;
+    let fatigaDuracionMs = 0;
 
     if (!hasFace) {
       this.sadSinceMs = null;
       this.eyesClosedSinceMs = null;
+      this.yawnSinceMs = null;
 
       if (this.noFaceSinceMs === null) {
         this.noFaceSinceMs = nowMs;
@@ -250,7 +267,7 @@ export class FaceEmotionEngine {
         // Sin rostro sostenido > 2.5s -> atención entre 15% y 25%
         const extraRatio = clamp01((sinRostroMs - DISTRACTED_HOLD_MS) / 3000);
         atencionExacta = Math.round(25 - extraRatio * 10); // 25% -> 15%
-        probs = { atento: 0.04, distraido: 0.90, triste: 0.03, alegre: 0.03 };
+        probs = { atento: 0.04, distraido: 0.88, triste: 0.03, alegre: 0.03, fatiga: 0.02 };
         motivo = "Rostro fuera de cámara (>2.5s)";
       } else {
         // Breve oclusión (< 2.5s): mantener estado previo estable sin falso positivo instantáneo
@@ -258,8 +275,8 @@ export class FaceEmotionEngine {
         atencionExacta = bestClass === "distraido" ? 28 : 84;
         probs =
           bestClass === "distraido"
-            ? { atento: 0.12, distraido: 0.80, triste: 0.04, alegre: 0.04 }
-            : { atento: 0.82, distraido: 0.10, triste: 0.04, alegre: 0.04 };
+            ? { atento: 0.12, distraido: 0.78, triste: 0.04, alegre: 0.04, fatiga: 0.02 }
+            : { atento: 0.82, distraido: 0.09, triste: 0.04, alegre: 0.04, fatiga: 0.01 };
         motivo = "Detectando rostro...";
       }
     } else {
@@ -312,6 +329,8 @@ export class FaceEmotionEngine {
       const frown = (g("mouthFrownLeft") + g("mouthFrownRight")) * 0.5;
       const browInner = g("browInnerUp");
       const blink = (g("eyeBlinkLeft") + g("eyeBlinkRight")) * 0.5;
+      const eyeOpenRaw = clamp01(1 - blink);
+      const jawOpen = g("jawOpen");
 
       // 4. Suavizado exponencial EMA de 5 frames
       const smooth = this._updateEma({
@@ -324,10 +343,11 @@ export class FaceEmotionEngine {
         smile,
         frown,
         browInner,
-        blink
+        blink,
+        jawOpen
       });
 
-      // 5. Autocalibración automática de postura neutral durante 2.5 segundos
+      // 5. Autocalibración automática de postura neutral y apertura ocular personal (2.5 segundos)
       if (!this.isCalibrated) {
         if (this.calibrationStartMs === null) {
           this.calibrationStartMs = nowMs;
@@ -338,7 +358,16 @@ export class FaceEmotionEngine {
         this.calSamples += 1;
         this.sumYaw += yawDeg;
         this.sumPitch += pitchDeg;
-        this.sumEAR += earAvg;
+        this.sumEARAll += earAvg;
+        this.sumEyeOpenAll += eyeOpenRaw;
+
+        // Excluir parpadeos momentáneos al calcular el promedio personal de ojos abiertos
+        if (blink < 0.60) {
+          this.earCalSamples += 1;
+          this.sumEAR += earAvg;
+          this.sumEyeOpen += eyeOpenRaw;
+        }
+
         this.sumLookDown += lookDown;
         this.sumLookLeft += lookLeft;
         this.sumLookRight += lookRight;
@@ -348,13 +377,31 @@ export class FaceEmotionEngine {
 
         this.baselineYaw = this.sumYaw / this.calSamples;
         this.baselinePitch = this.sumPitch / this.calSamples;
-        this.baselineEAR = Math.max(0.16, this.sumEAR / this.calSamples);
+
+        const earProm =
+          this.earCalSamples >= 2
+            ? this.sumEAR / this.earCalSamples
+            : this.sumEARAll / this.calSamples;
+        const openProm =
+          this.earCalSamples >= 2
+            ? this.sumEyeOpen / this.earCalSamples
+            : this.sumEyeOpenAll / this.calSamples;
+
+        // Sin umbral absoluto alto que penalice mirar hacia abajo en celular
+        this.baselineEAR = Math.max(0.08, earProm);
+        this.baselineEyeOpen = Math.max(0.15, openProm);
+        this.baselineBlink = clamp01(1 - this.baselineEyeOpen);
+
         this.baselineLookDown = this.sumLookDown / this.calSamples;
         this.baselineLookLeft = this.sumLookLeft / this.calSamples;
         this.baselineLookRight = this.sumLookRight / this.calSamples;
         this.baselineSmile = Math.min(0.20, this.sumSmile / this.calSamples);
         this.baselineFrown = Math.min(0.22, this.sumFrown / this.calSamples);
         this.baselineBrowInner = Math.min(0.22, this.sumBrowInner / this.calSamples);
+
+        // Reiniciar temporizadores de fatiga durante calibración
+        this.eyesClosedSinceMs = null;
+        this.yawnSinceMs = null;
 
         if (elapsedCal >= CALIBRATION_DURATION_MS && this.calSamples >= 3) {
           this.isCalibrated = true;
@@ -363,12 +410,12 @@ export class FaceEmotionEngine {
         const restante = Math.max(0.1, (CALIBRATION_DURATION_MS - elapsedCal) / 1000).toFixed(1);
         bestClass = "atento";
         atencionExacta = 94;
-        probs = { atento: 0.94, distraido: 0.02, triste: 0.02, alegre: 0.02 };
+        probs = { atento: 0.94, distraido: 0.02, triste: 0.02, alegre: 0.02, fatiga: 0.0 };
         motivo = this.isCalibrated
-          ? "Postura calibrada • Mirada en clase"
-          : `Calibrando postura neutral (${restante}s)...`;
+          ? "Postura y apertura ocular calibradas"
+          : `Calibrando mirada y ojos (${restante}s)...`;
       } else {
-        // 6. Desviaciones 100% RELATIVAS al baseline calibrado (inmune a ángulo de celular en vertical)
+        // 6. Desviaciones 100% RELATIVAS al baseline personal calibrado (inmune a ángulo de celular)
         deltaYaw = Math.abs(smooth.yaw - this.baselineYaw);
         deltaPitch = Math.abs(smooth.pitch - this.baselinePitch);
         const deltaLookDown = Math.max(0, smooth.lookDown - this.baselineLookDown);
@@ -377,37 +424,71 @@ export class FaceEmotionEngine {
           Math.max(0, smooth.lookRight - this.baselineLookRight)
         );
 
-        // Detección de ojos cerrados sostenidos (sin confundir con parpadeo normal < 0.4s)
-        const ojosCerradosAhora =
-          smooth.blink > 0.68 && smooth.ear < this.baselineEAR * 0.62;
-        if (ojosCerradosAhora) {
-          if (this.eyesClosedSinceMs === null) this.eyesClosedSinceMs = nowMs;
+        // 7. Detección RELATIVA de fatiga/somnolencia con persistencia obligatoria de 6 segundos:
+        //    - Cierre ocular relativo: earActual < baselineEAR * 0.62 O (eyeBlink > 0.65 con caída relativa de apertura)
+        //    - Bostezo sostenido: jawOpen > 0.60
+        //    - Un parpadeo normal (150-400 ms) o abrir los ojos antes de 6s reinicia silenciosamente el contador.
+        const earActual = smooth.ear;
+        const aperturaActual = clamp01(1 - smooth.blink);
+        const ojosAbiertosRaw =
+          earAvg >= this.baselineEAR * 0.72 && blink <= Math.max(0.55, this.baselineBlink + 0.18);
+
+        const cierreOcularRelativo =
+          !ojosAbiertosRaw &&
+          (earActual < this.baselineEAR * 0.62 ||
+            (smooth.blink > 0.65 && aperturaActual < this.baselineEyeOpen * 0.62));
+
+        if (cierreOcularRelativo) {
+          if (this.eyesClosedSinceMs === null) {
+            this.eyesClosedSinceMs = nowMs;
+          }
         } else {
+          // Abrió los ojos antes de 6s: reiniciar silenciosamente sin disparar alerta ni guardar incidencia
           this.eyesClosedSinceMs = null;
         }
-        const ojosCerradosSostenidos =
-          this.eyesClosedSinceMs !== null && nowMs - this.eyesClosedSinceMs >= DISTRACTED_HOLD_MS;
+
+        const bostezoSostenidoAhora = smooth.jawOpen > 0.60 && jawOpen > 0.50;
+        if (bostezoSostenidoAhora) {
+          if (this.yawnSinceMs === null) {
+            this.yawnSinceMs = nowMs;
+          }
+        } else {
+          this.yawnSinceMs = null;
+        }
+
+        const cierreContinuoMs =
+          this.eyesClosedSinceMs !== null ? nowMs - this.eyesClosedSinceMs : 0;
+        const bostezoContinuoMs =
+          this.yawnSinceMs !== null ? nowMs - this.yawnSinceMs : 0;
+
+        const fatigaPorOjos = cierreContinuoMs >= FATIGUE_HOLD_MS;
+        const fatigaPorBostezo = bostezoContinuoMs >= FATIGUE_HOLD_MS;
+        fatigaConfirmada = fatigaPorOjos || fatigaPorBostezo;
+        fatigaTipo = fatigaPorBostezo ? "bostezo" : fatigaPorOjos ? "ojos_cerrados" : null;
+        fatigaDuracionMs = Math.max(cierreContinuoMs, bostezoContinuoMs);
 
         // Condición de desviación fuera de pantalla (deltaYaw >= 22° o deltaPitch >= 20° o desvío ocular extremo relativo)
+        // Nota: NO se incluye cierre ocular aquí para no generar falsos positivos antes de los 6s obligatorios.
         const miradaFueraPantalla =
           deltaYaw >= 22 ||
           deltaPitch >= 20 ||
           (deltaLookSide >= 0.48 && deltaYaw >= 14) ||
-          (deltaLookDown >= 0.50 && deltaPitch >= 14) ||
-          ojosCerradosSostenidos;
+          (deltaLookDown >= 0.50 && deltaPitch >= 14);
 
-        if (miradaFueraPantalla) {
+        if (miradaFueraPantalla && !fatigaConfirmada) {
           if (this.distractedSinceMs === null) this.distractedSinceMs = nowMs;
         } else {
           this.distractedSinceMs = null;
         }
 
         const distraidoConfirmado =
+          !fatigaConfirmada &&
           this.distractedSinceMs !== null &&
           nowMs - this.distractedSinceMs >= DISTRACTED_HOLD_MS;
 
         // Condición real de Triste: mouthFrown > 0.40 y browInnerUp > 0.38 sostenido > 2.0s (sin sonrisa)
         const gestoTristeReal =
+          !fatigaConfirmada &&
           !miradaFueraPantalla &&
           smooth.smile < 0.30 &&
           smooth.frown > 0.40 &&
@@ -424,31 +505,42 @@ export class FaceEmotionEngine {
 
         // Condición real de Alegre: mouthSmile > 0.45 con mirada centrada en clase
         const alegreConfirmado =
-          !miradaFueraPantalla && !ojosCerradosSostenidos && smooth.smile > 0.45;
+          !fatigaConfirmada && !miradaFueraPantalla && smooth.smile > 0.45;
 
-        if (distraidoConfirmado) {
+        if (fatigaConfirmada) {
+          bestClass = "fatiga";
+          const extraFatiga = clamp01((fatigaDuracionMs - FATIGUE_HOLD_MS) / 4000);
+          atencionExacta = Math.round(clamp(32 - extraFatiga * 14, 18, 32));
+          const pFatiga = clamp(0.80 + extraFatiga * 0.15, 0.80, 0.95);
+          probs = {
+            atento: (1 - pFatiga) * 0.30,
+            distraido: (1 - pFatiga) * 0.35,
+            triste: (1 - pFatiga) * 0.25,
+            alegre: (1 - pFatiga) * 0.10,
+            fatiga: pFatiga
+          };
+          motivo = fatigaPorBostezo
+            ? "Fatiga detectada • Bostezo sostenido (>6s)"
+            : "Fatiga detectada • Cierre ocular continuo (>6s)";
+        } else if (distraidoConfirmado) {
           bestClass = "distraido";
           // Severidad real de desviación -> atención exacta entre 15% y 35%
           const devNorm = clamp01(
-            Math.max(
-              (deltaYaw - 22) / 28,
-              (deltaPitch - 20) / 26,
-              ojosCerradosSostenidos ? 0.8 : 0
-            )
+            Math.max((deltaYaw - 22) / 28, (deltaPitch - 20) / 26)
           );
           atencionExacta = Math.round(clamp(35 - devNorm * 20, 15, 35));
           const pDist = clamp(0.75 + devNorm * 0.20, 0.75, 0.95);
           probs = {
-            atento: (1 - pDist) * 0.5,
+            atento: (1 - pDist) * 0.45,
             distraido: pDist,
             triste: (1 - pDist) * 0.25,
-            alegre: (1 - pDist) * 0.25
+            alegre: (1 - pDist) * 0.20,
+            fatiga: (1 - pDist) * 0.10
           };
-          motivo = ojosCerradosSostenidos
-            ? "Ojos cerrados sostenidos (>2.5s)"
-            : deltaYaw >= deltaPitch
-            ? `Cabeza desviada ${Math.round(deltaYaw)}° (>2.5s)`
-            : `Mirada fuera de pantalla ${Math.round(deltaPitch)}° (>2.5s)`;
+          motivo =
+            deltaYaw >= deltaPitch
+              ? `Cabeza desviada ${Math.round(deltaYaw)}° (>2.5s)`
+              : `Mirada fuera de pantalla ${Math.round(deltaPitch)}° (>2.5s)`;
         } else if (alegreConfirmado) {
           bestClass = "alegre";
           // Sonrisa real con mirada en clase -> atención exacta entre 88% y 100%
@@ -459,8 +551,9 @@ export class FaceEmotionEngine {
           probs = {
             atento: (1 - pAlegre) * 0.75,
             distraido: (1 - pAlegre) * 0.10,
-            triste: (1 - pAlegre) * 0.15,
-            alegre: pAlegre
+            triste: (1 - pAlegre) * 0.10,
+            alegre: pAlegre,
+            fatiga: (1 - pAlegre) * 0.05
           };
           motivo = "Sonrisa natural detectada • En clase";
         } else if (tristeConfirmado) {
@@ -470,10 +563,11 @@ export class FaceEmotionEngine {
           atencionExacta = Math.round(clamp(65 - sadStrength * 20, 45, 65));
           const pTriste = clamp(0.70 + sadStrength * 0.24, 0.70, 0.94);
           probs = {
-            atento: (1 - pTriste) * 0.65,
-            distraido: (1 - pTriste) * 0.25,
+            atento: (1 - pTriste) * 0.60,
+            distraido: (1 - pTriste) * 0.20,
             triste: pTriste,
-            alegre: (1 - pTriste) * 0.10
+            alegre: (1 - pTriste) * 0.10,
+            fatiga: (1 - pTriste) * 0.10
           };
           motivo = "Expresión triste o decaída (>2s)";
         } else {
@@ -488,8 +582,9 @@ export class FaceEmotionEngine {
           probs = {
             atento: pAtento,
             distraido: (1 - pAtento) * 0.45,
-            triste: (1 - pAtento) * 0.25,
-            alegre: (1 - pAtento) * 0.30
+            triste: (1 - pAtento) * 0.20,
+            alegre: (1 - pAtento) * 0.30,
+            fatiga: (1 - pAtento) * 0.05
           };
           motivo = miradaFueraPantalla
             ? "Mirada desviándose brevemente..."
@@ -504,7 +599,8 @@ export class FaceEmotionEngine {
       { className: "atento", probability: probs.atento },
       { className: "distraido", probability: probs.distraido },
       { className: "triste", probability: probs.triste },
-      { className: "alegre", probability: probs.alegre }
+      { className: "alegre", probability: probs.alegre },
+      { className: "fatiga", probability: probs.fatiga }
     ];
 
     predicciones.meta = {
@@ -514,7 +610,14 @@ export class FaceEmotionEngine {
       atencionExacta,
       calibrando: !this.isCalibrated,
       deltaYaw: Math.round(deltaYaw),
-      deltaPitch: Math.round(deltaPitch)
+      deltaPitch: Math.round(deltaPitch),
+      earActual: Number(this.ema.ear.toFixed(3)),
+      baselineEAR: Number(this.baselineEAR.toFixed(3)),
+      eyeBlink: Number(this.ema.blink.toFixed(3)),
+      jawOpen: Number(this.ema.jawOpen.toFixed(3)),
+      fatigaConfirmada,
+      fatigaTipo,
+      fatigaDuracionMs
     };
 
     this.lastResult = predicciones;

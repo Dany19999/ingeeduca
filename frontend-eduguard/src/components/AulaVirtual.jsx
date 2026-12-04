@@ -260,7 +260,7 @@ export default function AulaVirtual({
   const ultimoEnvioMetricaRef = useRef(0);
   const ultimoEnvioWsTelemetriaRef = useRef(0);
   const ultimaEmocionWsRef = useRef("");
-  const ultimoIncidenteEmitidoRef = useRef(0);
+  const ultimoIncidenteEmitidoRef = useRef({});
 
   // Estado del flujo de cámara real
   const [streamLocal, setStreamLocal] = useState(null);
@@ -1566,10 +1566,22 @@ export default function AulaVirtual({
     };
   }, [rol, camaraActiva, streamLocal, aulaId, usuario]);
 
-  // Helper para normalizar y obtener estilos y emojis de los 4 estados requeridos:
-  // Atento, Distraído, Triste, Alegre
+  // Helper para normalizar y obtener estilos y emojis de los estados biométricos:
+  // Atento, Distraído, Triste, Alegre y Fatiga (confirmada > 6s continuos)
   const obtenerDatosEstado = (emocion) => {
     const emo = (emocion || "").toUpperCase();
+    if (emo.includes("FATIGA") || emo.includes("SOMNOL")) {
+      return {
+        id: "Fatiga",
+        nombre: "Fatiga",
+        emoji: "😴",
+        badge: "bg-rose-50 text-rose-700 border-rose-300",
+        pill: "bg-rose-100 text-rose-800 border-rose-200",
+        dot: "bg-rose-500",
+        colorTexto: "text-rose-700",
+        bgSoft: "bg-rose-50"
+      };
+    }
     if (emo.includes("DISTRA")) {
       return {
         id: "Distraído",
@@ -1640,7 +1652,7 @@ export default function AulaVirtual({
     }
   }, [streamLocal, camaraDocenteActiva, camaraActiva, rol]);
 
-  // Normaliza clases (atento, distraido, triste, alegre) ignorando mayúsculas, minúsculas o tildes
+  // Normaliza clases (atento, distraido, triste, alegre, fatiga) ignorando mayúsculas, minúsculas o tildes
   const normalizarClasePredicha = useCallback((clase) => {
     if (!clase) return "Atento";
     const limpia = String(clase)
@@ -1649,6 +1661,7 @@ export default function AulaVirtual({
       .replace(/[\u0300-\u036f]/g, "")
       .trim();
 
+    if (limpia.includes("fatiga") || limpia.includes("somnolencia")) return "Fatiga";
     if (limpia.includes("distra")) return "Distraído";
     if (limpia.includes("triste")) return "Triste";
     if (limpia.includes("alegre") || limpia.includes("feliz")) return "Alegre";
@@ -1671,6 +1684,9 @@ export default function AulaVirtual({
       case "Distraído":
         // Desviación pronunciada o ausencia > 2.5s (15% - 35%)
         return Math.max(15, Math.min(35, Math.round(35 - prob * 20)));
+      case "Fatiga":
+        // Cierre ocular relativo o bostezo sostenido continuo >= 6s (18% - 35%)
+        return Math.max(18, Math.min(35, Math.round(35 - prob * 17)));
       default:
         return 92;
     }
@@ -1718,7 +1734,7 @@ export default function AulaVirtual({
 
       let estadoCalc = "concentrado";
       if (estado === "Distraído") estadoCalc = "distraido";
-      else if (estado === "Triste") estadoCalc = "fatiga";
+      else if (estado === "Fatiga") estadoCalc = "fatiga";
 
       await fetch(`${apiUrl}/api/metricas/atencion`, {
         method: "POST",
@@ -1740,12 +1756,21 @@ export default function AulaVirtual({
   }, [clase, aulaId, usuario]);
 
   // Emisión y distribución de incidentes en tiempo real a PostgreSQL y sockets docentes
-  const emitirAlertaIncidente = useCallback(async (tipoIncidente, descripcion, atencionScore) => {
+  // Con cooldown de 60 segundos por tipo de incidente (fatiga / distraccion)
+  const emitirAlertaIncidente = useCallback(async (tipoIncidente, descripcion, atencionScore, metaExtra = null) => {
+    const tipoNorm = String(tipoIncidente || "distraccion").toLowerCase().includes("fatiga")
+      ? "fatiga"
+      : "distraccion";
+
     const ahora = Date.now();
-    if (ahora - ultimoIncidenteEmitidoRef.current < 15000) {
+    const ultimoDeEsteTipo = ultimoIncidenteEmitidoRef.current?.[tipoNorm] || 0;
+    if (ahora - ultimoDeEsteTipo < 60000) {
       return;
     }
-    ultimoIncidenteEmitidoRef.current = ahora;
+    ultimoIncidenteEmitidoRef.current = {
+      ...(ultimoIncidenteEmitidoRef.current || {}),
+      [tipoNorm]: ahora
+    };
 
     const horaStr = new Date().toLocaleTimeString("es-PE", {
       hour: "2-digit",
@@ -1757,32 +1782,38 @@ export default function AulaVirtual({
     const roomTarget = aulaId || "AULA-101";
 
     const payload = {
-      tipo: "INCIDENTE_CONDUCTA",
+      tipo: "alerta_incidente",
+      room_id: roomTarget,
       aula_id: roomTarget,
+      estudiante_id: usuario?.id ?? null,
       estudiante: usuario?.nombre || "Estudiante",
+      tipo_incidente: tipoNorm,
       incidente: descripcion,
       severidad: "ALTA",
       hora: horaStr,
       metricas: {
+        estudiante_id: usuario?.id ?? null,
         alumnos_conectados: (listaEstudiantesActivos?.length || 0) + 1,
-        atencion_promedio: Number(atencionScore) || 50
+        atencion_promedio: Number(atencionScore) || 50,
+        ...(metaExtra && typeof metaExtra === "object" ? metaExtra : {})
       }
     };
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(payload));
-    }
-
     try {
       const apiUrl = API_URL;
-      await fetch(`${apiUrl}/api/aulas/${roomTarget}/alertas`, {
+      const resp = await fetch(`${apiUrl}/api/aulas/${roomTarget}/alertas`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
-      console.log("[Incidente IA] Alerta distribuida a PostgreSQL y sockets docentes:", payload);
+      if (!resp.ok && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify(payload));
+      }
     } catch (err) {
-      console.warn("[Incidente IA] Error al notificar alerta al backend:", err);
+      console.warn("[Incidente IA] Error REST al notificar alerta, intentando por WS:", err);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify(payload));
+      }
     }
   }, [aulaId, usuario, listaEstudiantesActivos]);
 
@@ -2038,17 +2069,26 @@ export default function AulaVirtual({
             : calcularScoreAtencion(claseNormalizada, maxProb);
         const certPct = Math.round(maxProb * 100);
 
-        // Reporte de telemetría hacia el docente (sin disparar tarjetas automáticas al alumno)
-        if (claseNormalizada === "Distraído" || claseNormalizada === "Triste") {
+        // Reporte de incidentes al backend (sin disparar tarjetas automáticas al alumno):
+        // - "Fatiga detectada" SOLO tras >= 6 segundos continuos confirmados en FaceEmotionEngine.
+        // - "Distraído" solo tras desvío sostenido confirmado; si abre los ojos o vuelve a mirar, reinicia silenciosamente.
+        if (claseNormalizada === "Fatiga" && predicciones?.meta?.fatigaConfirmada) {
+          conteoDistraccionRef.current = 0;
+          emitirAlertaIncidente("fatiga", "Fatiga detectada", nuevoScore, {
+            ear_actual: predicciones?.meta?.earActual,
+            baseline_ear: predicciones?.meta?.baselineEAR,
+            eye_blink: predicciones?.meta?.eyeBlink,
+            jaw_open: predicciones?.meta?.jawOpen,
+            fatiga_tipo: predicciones?.meta?.fatigaTipo,
+            duracion_ms: predicciones?.meta?.fatigaDuracionMs
+          });
+        } else if (claseNormalizada === "Distraído") {
           conteoDistraccionRef.current += 1;
-          if (conteoDistraccionRef.current >= 10) {
-            const desc = claseNormalizada === "Triste"
-              ? "Expresión triste o fatiga sostenida detectada por cámara"
-              : "Distracción sostenida (>2.5s) detectada por cámara";
-            emitirAlertaIncidente("INCIDENTE_CONDUCTA", desc, nuevoScore);
+          if (conteoDistraccionRef.current >= 15) {
+            emitirAlertaIncidente("distraccion", "Distraído", nuevoScore);
           }
         } else {
-          conteoDistraccionRef.current = Math.max(0, conteoDistraccionRef.current - 2);
+          conteoDistraccionRef.current = 0;
         }
 
         setIaPrediccionInfo((prev) => {
@@ -3603,6 +3643,7 @@ export default function AulaVirtual({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
+                                conteoDistraccionRef.current = 0;
                                 modeloIaRef.current?.resetCalibration?.();
                               }}
                               title="Recalibrar postura y rostro neutro"
@@ -3796,7 +3837,10 @@ export default function AulaVirtual({
                       {modeloCargado && (
                         <button
                           type="button"
-                          onClick={() => modeloIaRef.current?.resetCalibration?.()}
+                          onClick={() => {
+                            conteoDistraccionRef.current = 0;
+                            modeloIaRef.current?.resetCalibration?.();
+                          }}
                           className="shrink-0 text-[9px] text-emerald-700 bg-emerald-50 font-semibold px-2 py-0.5 rounded-full border border-emerald-200 cursor-pointer"
                         >
                           Recalibrar
