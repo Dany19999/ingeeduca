@@ -113,8 +113,13 @@ export default function AulaVirtual({
   });
   const [streamPantalla, setStreamPantalla] = useState(null);
   const streamPantallaRef = useRef(null);
+  const presentadorActualRef = useRef(presentadorActual);
+  useEffect(() => {
+    presentadorActualRef.current = presentadorActual;
+  }, [presentadorActual]);
   const [modalCompartir, setModalCompartir] = useState(false);
   const [pantallaMaximizada, setPantallaMaximizada] = useState(false);
+  const [pantallaZoomMovil, setPantallaZoomMovil] = useState(false);
   const [notificacionShare, setNotificacionShare] = useState(null);
   const [tabModalShare, setTabModalShare] = useState("pantalla"); // "pantalla", "software", "ceder"
   const [manoLevantada, setManoLevantada] = useState(false);
@@ -177,8 +182,17 @@ export default function AulaVirtual({
   const [opcionPreguntaSeleccionada, setOpcionPreguntaSeleccionada] = useState(null);
   const [tiempoDescansoVisual, setTiempoDescansoVisual] = useState(15);
   const [intervencionEnviadaA, setIntervencionEnviadaA] = useState(null);
-  const [pestanaMovil, setPestanaMovil] = useState("participantes"); // "participantes" | "chat"
+  const [pestanaMovil, setPestanaMovil] = useState("chat"); // "chat" | "ia" | "participantes"
+  const seccionTabsMovilRef = useRef(null);
   const [mostrarMenuMasMovil, setMostrarMenuMasMovil] = useState(false);
+
+  const abrirPestanaMovil = (tab) => {
+    setPestanaMovil(tab);
+    if (tab === "chat") setMensajesNoLeidos(0);
+    setTimeout(() => {
+      seccionTabsMovilRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+  };
 
   const enviarIntervencionRapida = async (est) => {
     const stId = est.id || est.nombre;
@@ -700,10 +714,12 @@ export default function AulaVirtual({
           }
           if (estado?.pantalla && !desmontado) {
             const p = estado.pantalla;
-            if (p.isSharing && p.presentador && p.presentador.id !== usuario?.id) {
+            const presAct = presentadorActualRef.current;
+            const esPropia = p.presentador?.id && usuario?.id && String(p.presentador.id) === String(usuario.id);
+            if (p.isSharing && !esPropia && !presAct?.esTuPantalla) {
               setPantallaCompartida(true);
               setPresentadorActual({
-                ...p.presentador,
+                ...(p.presentador || { id: "docente-titular", nombre: clase?.docente || "Docente Titular", rol: "docente" }),
                 esTuPantalla: false,
                 tipo: "real",
                 software: p.software || "Pantalla Compartida",
@@ -712,9 +728,10 @@ export default function AulaVirtual({
               if (p.frame) {
                 setPantallaFrame(p.frame);
               }
-            } else if (!p.isSharing && presentadorActual.tipo === "real" && !presentadorActual.esTuPantalla) {
+            } else if (!p.isSharing && presAct?.tipo === "real" && !presAct?.esTuPantalla) {
               setPantallaCompartida(true);
               setPantallaFrame(null);
+              setPantallaZoomMovil(false);
               setPresentadorActual({
                 id: "docente-titular",
                 nombre: clase?.docente
@@ -824,24 +841,30 @@ export default function AulaVirtual({
             }
           } else if (mensaje.tipo === "pantalla_actualizada") {
             const p = mensaje.pantalla;
+            const presAct = presentadorActualRef.current;
             if (p?.isSharing) {
-              const esPropia = p.presentador?.id === usuario?.id;
-              if (!esPropia) {
+              const esPropia = p.presentador?.id && usuario?.id && String(p.presentador.id) === String(usuario.id);
+              if (!esPropia && !presAct?.esTuPantalla) {
+                const yaEstabaViendoReal = presAct?.tipo === "real";
                 setPantallaCompartida(true);
                 setPresentadorActual({
-                  ...p.presentador,
+                  ...(p.presentador || { id: "docente-titular", nombre: clase?.docente || "Docente Titular", rol: "docente" }),
                   esTuPantalla: false,
                   tipo: "real",
                   software: p.software || "Pantalla Compartida",
                   tituloVentana: p.titulo || "Transmisión en Directo"
                 });
                 if (p.frame) setPantallaFrame(p.frame);
-                mostrarNotificacionShare(`¡${p.presentador?.nombre || "Docente"} está transmitiendo su pantalla!`);
+                if (!yaEstabaViendoReal) {
+                  mostrarNotificacionShare(`¡${p.presentador?.nombre || "Docente"} está transmitiendo su pantalla!`);
+                }
               }
             } else {
-              if (!presentadorActual.esTuPantalla) {
+              if (!presAct?.esTuPantalla) {
+                const estabaViendoReal = presAct?.tipo === "real";
                 setPantallaCompartida(true);
                 setPantallaFrame(null);
+                setPantallaZoomMovil(false);
                 setPresentadorActual({
                   id: "docente-titular",
                   nombre: clase?.docente
@@ -855,7 +878,9 @@ export default function AulaVirtual({
                   software: clase?.software || "Autodesk Revit 2026",
                   tituloVentana: "Revit 2026 - Modelado de Zapatas y Vigas Confinadas"
                 });
-                mostrarNotificacionShare("Transmisión de pantalla finalizada.");
+                if (estabaViendoReal) {
+                  mostrarNotificacionShare("Transmisión de pantalla finalizada.");
+                }
               }
             }
           } else if (mensaje.tipo === "STREAM_VIDEO_DOCENTE") {
@@ -915,9 +940,20 @@ export default function AulaVirtual({
               }
             }
           } else if (mensaje.tipo === "pantalla_frame") {
-            if (mensaje.frame) {
+            const presAct = presentadorActualRef.current;
+            if (mensaje.frame && !presAct?.esTuPantalla) {
               setPantallaFrame(mensaje.frame);
               setPantallaCompartida(true);
+              setPresentadorActual((prev) => {
+                if (prev.tipo === "real" && !prev.esTuPantalla) return prev;
+                return {
+                  ...(mensaje.presentador || prev),
+                  esTuPantalla: false,
+                  tipo: "real",
+                  software: mensaje.software || prev.software || "Pantalla Compartida",
+                  tituloVentana: mensaje.titulo || "Transmisión en Directo"
+                };
+              });
             }
           } else if (mensaje.tipo === "reaccion") {
             if (mensaje.usuario !== usuario?.nombre) {
@@ -1848,35 +1884,56 @@ export default function AulaVirtual({
         tempVideo.playsInline = true;
         tempVideo.play().catch(() => {});
 
+        let ticksFrame = 0;
         frameIntervalRef.current = setInterval(() => {
           try {
-            const vid = screenVideoDomRef.current || tempVideo;
+            const vid = screenVideoDomRef.current && screenVideoDomRef.current.videoWidth > 0
+              ? screenVideoDomRef.current
+              : tempVideo;
             if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
-              const maxW = 960;
+              const ws = wsRef.current;
+              // Evitar saturar el buffer WebSocket en conexiones móviles
+              if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > 220000) {
+                return;
+              }
+              const maxW = 854;
               const scale = Math.min(1, maxW / vid.videoWidth);
               canvas.width = Math.round(vid.videoWidth * scale);
               canvas.height = Math.round(vid.videoHeight * scale);
-              const ctx = canvas.getContext("2d");
+              const ctx = canvas.getContext("2d", { alpha: false });
               ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-              const frameData = canvas.toDataURL("image/jpeg", 0.65);
+              const frameData = canvas.toDataURL("image/jpeg", 0.58);
 
-              const framePayload = {
-                isSharing: true,
-                presentador: presentadorInfo,
-                frame: frameData,
-                software: presentadorInfo.software,
-                titulo: presentadorInfo.tituloVentana
-              };
-
-              if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-                wsRef.current.send(JSON.stringify({ tipo: "pantalla", pantalla: framePayload }));
-                wsRef.current.send(JSON.stringify({ tipo: "pantalla_frame", frame: frameData }));
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  tipo: "pantalla_frame",
+                  frame: frameData,
+                  presentador: presentadorInfo,
+                  software: presentadorInfo.software,
+                  titulo: presentadorInfo.tituloVentana
+                }));
               }
+
+              // Respaldo REST cada ~4s (y en el primer fotograma) para móviles recién conectados
+              if (ticksFrame === 0 || ticksFrame % 18 === 0) {
+                fetch(`${API_URL}/api/salas/${aulaId}/pantalla`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    isSharing: true,
+                    presentador: presentadorInfo,
+                    frame: frameData,
+                    software: presentadorInfo.software,
+                    titulo: presentadorInfo.tituloVentana
+                  })
+                }).catch(() => {});
+              }
+              ticksFrame += 1;
             }
           } catch (e) {
             console.warn("Captura de fotograma:", e);
           }
-        }, 110);
+        }, 220);
 
         if (stream.getVideoTracks().length > 0) {
           stream.getVideoTracks()[0].onended = () => {
@@ -2375,14 +2432,50 @@ export default function AulaVirtual({
           
           {/* MODO 1: ESCENARIO PRINCIPAL (BIM / REVIT / S10 + TIRA DE CÁMARAS) */}
           {modoDiseno === "escenario" && (
-            <div className="flex-1 flex flex-col lg:flex-row gap-3 min-h-0 lg:overflow-hidden">
+            <div className="flex flex-col lg:flex-row gap-2.5 sm:gap-3 lg:flex-1 lg:min-h-0 lg:overflow-hidden">
               
               {/* Pantalla Compartida Principal (Visualizador BIM Interactivo o Screen Share) */}
-              <div className={`rounded-2xl bg-white border border-slate-200 overflow-hidden flex flex-col shadow-sm relative ${
-                pantallaCompartida ? "w-full aspect-video md:aspect-auto flex-1" : "hidden lg:flex flex-1"
+              <div className={`rounded-2xl bg-white border border-slate-200 overflow-hidden flex-col shadow-sm relative ${
+                pantallaCompartida && presentadorActual.tipo === "real"
+                  ? "flex w-full shrink-0 lg:flex-1 lg:min-h-0"
+                  : "hidden lg:flex lg:flex-1 lg:min-h-0"
               }`}>
                 
-                {/* Header del Escenario de Software / Pantalla Compartida (Oculto en móvil) */}
+                {/* Barra compacta de pantalla compartida en móvil (< md) */}
+                {presentadorActual.tipo === "real" && (
+                  <div className="flex md:hidden items-center justify-between gap-2 px-3 py-2 bg-slate-900 text-white border-b border-slate-800 shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                      <span className="text-[11px] font-bold truncate">
+                        {presentadorActual.esTuPantalla
+                          ? "Tu pantalla en vivo"
+                          : `Pantalla: ${presentadorActual.nombre || nombreDocente}`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {presentadorActual.esTuPantalla && (
+                        <button
+                          type="button"
+                          onClick={detenerCompartirPantalla}
+                          className="px-2 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          Detener
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPantallaZoomMovil(true)}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer active:scale-95"
+                        title="Ver pantalla completa"
+                      >
+                        <Maximize2 size={11} />
+                        <span>Ampliar</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Header del Escenario de Software / Pantalla Compartida (Desktop >= md) */}
                 <div className="hidden md:flex h-12 bg-white border-b border-slate-200 px-4 items-center justify-between shrink-0 gap-3">
                   <div className="flex items-center gap-2 overflow-hidden">
                     <Monitor size={16} className={presentadorActual.esTuPantalla ? "text-emerald-600" : "text-indigo-600"} />
@@ -2477,7 +2570,9 @@ export default function AulaVirtual({
                 </div>
 
                 {/* Contenido Visual del Software Compartido */}
-                <div className="flex-1 relative bg-slate-100/70 flex items-center justify-center p-3 sm:p-5 overflow-hidden">
+                <div className={`flex-1 relative bg-slate-100/70 flex items-center justify-center overflow-hidden ${
+                  presentadorActual.tipo === "real" ? "p-1 sm:p-4 aspect-video lg:aspect-auto min-h-[210px] sm:min-h-[280px] lg:min-h-0" : "p-3 sm:p-5"
+                }`}>
                   {pantallaCompartida ? (
                     presentadorActual.tipo === "real" ? (
                       presentadorActual.esTuPantalla && streamPantalla ? (
@@ -2509,7 +2604,14 @@ export default function AulaVirtual({
                         </div>
                       ) : (
                         /* TRANSMISIÓN RECIBIDA DE LA PANTALLA DEL DOCENTE EN VIVO (VISTA ESTUDIANTE) */
-                        <div className="w-full h-full rounded-2xl border border-slate-300 bg-slate-950 relative flex items-center justify-center overflow-hidden shadow-md">
+                        <div
+                          onClick={() => {
+                            if (typeof window !== "undefined" && window.innerWidth < 768 && pantallaFrame) {
+                              setPantallaZoomMovil(true);
+                            }
+                          }}
+                          className="w-full h-full rounded-xl sm:rounded-2xl border border-slate-300 bg-slate-950 relative flex items-center justify-center overflow-hidden shadow-md cursor-pointer md:cursor-default"
+                        >
                           {pantallaFrame ? (
                             <img
                               src={pantallaFrame}
@@ -2517,38 +2619,40 @@ export default function AulaVirtual({
                               className="w-full h-full object-contain select-none"
                             />
                           ) : (
-                            <div className="flex flex-col items-center justify-center text-center p-6 space-y-4">
-                              <div className="w-16 h-16 rounded-2xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/40 flex items-center justify-center animate-pulse shadow-lg">
-                                <Monitor size={32} />
+                            <div className="flex flex-col items-center justify-center text-center p-4 sm:p-6 space-y-3 sm:space-y-4">
+                              <div className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/40 flex items-center justify-center animate-pulse shadow-lg">
+                                <Monitor size={28} />
                               </div>
                               <div className="space-y-1">
-                                <div className="text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2">
-                                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping shrink-0" />
-                                  <span className="truncate max-w-[280px] sm:max-w-none">
-                                    ¡{nombreDocente || presentadorActual.nombre || "Mg. Ing. Víctor Huamán"} está transmitiendo su pantalla!
+                                <div className="text-white font-bold text-xs sm:text-base flex items-center justify-center gap-2">
+                                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping shrink-0" />
+                                  <span className="truncate max-w-[250px] sm:max-w-none">
+                                    ¡{nombreDocente || presentadorActual.nombre || "Docente"} está compartiendo pantalla!
                                   </span>
                                 </div>
-                                <p className="text-slate-400 text-xs">
-                                  Sincronizando fotogramas y transmisión en vivo de la clase...
+                                <p className="text-slate-400 text-[11px] sm:text-xs">
+                                  Recibiendo fotogramas en vivo...
                                 </p>
-                              </div>
-                              <div className="flex items-center gap-2 text-[11px] text-emerald-400 bg-emerald-950/60 px-3 py-1 rounded-full border border-emerald-500/30">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                <span>Transmisión en directo sincronizada • Modo Colaborativo</span>
                               </div>
                             </div>
                           )}
 
-                          <div className="absolute top-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-700 flex items-center gap-2 text-xs text-white shadow-md">
+                          <div className="hidden sm:flex absolute top-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-700 items-center gap-2 text-xs text-white shadow-md">
                             <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
                             <span className="font-bold">EN VIVO</span>
                             <span className="text-slate-400 font-mono text-[11px]">• {presentadorActual.nombre || "Docente"}</span>
                           </div>
 
-                          <div className="absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-700 flex items-center gap-2 text-xs text-white shadow-md">
-                            <span className="text-emerald-400 font-semibold">{presentadorActual.software || "Autodesk Revit 2026"}</span>
-                            <span className="text-slate-400 font-mono text-[11px]">• 1080p HD Sincronizado</span>
+                          <div className="hidden sm:flex absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-700 items-center gap-2 text-xs text-white shadow-md">
+                            <span className="text-emerald-400 font-semibold">{presentadorActual.software || "Pantalla Compartida"}</span>
+                            <span className="text-slate-400 font-mono text-[11px]">• HD Sincronizado</span>
                           </div>
+
+                          {pantallaFrame && (
+                            <span className="sm:hidden absolute bottom-2 right-2 bg-slate-900/80 text-white text-[10px] font-semibold px-2 py-0.5 rounded-lg border border-white/15 backdrop-blur-xs">
+                              Toca para ampliar
+                            </span>
+                          )}
                         </div>
                       )
                     ) : softwareTab === "revit" ? (
@@ -2748,8 +2852,10 @@ export default function AulaVirtual({
 
               {/* Tira Lateral de Cámaras (Docente y Estudiante - mismo formato cuadrado/4:3) */}
               {!pantallaMaximizada && (
-                <div className="w-full lg:w-80 flex flex-col gap-3 shrink-0 lg:overflow-y-auto lg:max-h-full lg:pr-0.5">
+                <div className="w-full lg:w-80 flex flex-col gap-2.5 sm:gap-3 shrink-0 lg:overflow-y-auto lg:max-h-full lg:pr-0.5">
                 
+                {/* Contenedor de Cámaras: en móvil van lado a lado (2 columnas limpias) para que la pantalla compartida y el chat queden visibles y ordenados */}
+                <div className="grid grid-cols-2 gap-2 md:flex md:flex-col md:gap-3">
                 {/* 1. MÓDULO CÁMARA DEL DOCENTE */}
                 <div
                   onClick={() => {
@@ -2757,7 +2863,7 @@ export default function AulaVirtual({
                       iniciarCamara();
                     }
                   }}
-                  className={`w-full shrink-0 aspect-[4/3] md:h-[210px] rounded-2xl bg-slate-900 border-2 border-emerald-500/70 relative overflow-hidden shadow-sm flex flex-col justify-between p-3 group ${
+                  className={`w-full shrink-0 aspect-[4/3] md:h-[210px] rounded-2xl bg-slate-900 border-2 border-emerald-500/70 relative overflow-hidden shadow-sm flex flex-col justify-between p-2 sm:p-3 group ${
                     rol === "docente" && !streamLocal ? "cursor-pointer hover:border-emerald-400" : ""
                   }`}
                 >
@@ -2954,9 +3060,9 @@ export default function AulaVirtual({
                     </div>
                   </div>
 
-                  {/* Barra inferior FUERA del video (solo estudiante) para estado y control rápido */}
+                  {/* Barra inferior FUERA del video (solo estudiante, visible en escritorio dentro de la tarjeta) */}
                   {rol === "estudiante" && (
-                    <div className="px-2.5 py-2 bg-white border-t border-slate-100 flex flex-col gap-1.5">
+                    <div className="hidden md:flex px-2.5 py-2 bg-white border-t border-slate-100 flex-col gap-1.5">
                       <div className="flex items-center justify-between gap-2 text-[10px]">
                         <span className="text-slate-500 font-medium truncate">
                           {iaPrediccionInfo?.motivo || "Detección facial activa"}
@@ -3004,111 +3110,210 @@ export default function AulaVirtual({
                     </div>
                   )}
                 </div>
-
-                {/* 3. NAVEGACIÓN LIMPIA POR PESTAÑAS EN MÓVIL (< md) */}
-                <div className="md:hidden flex items-center bg-slate-100 p-1 rounded-2xl border border-slate-200 shadow-2xs w-full">
-                  <button
-                    onClick={() => setPestanaMovil("participantes")}
-                    className={`flex-1 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                      pestanaMovil === "participantes"
-                        ? "bg-white text-emerald-800 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    <Users size={14} className={pestanaMovil === "participantes" ? "text-emerald-600" : "text-slate-500"} />
-                    <span>Participantes ({listaEstudiantesActivos.length + 1})</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setPestanaMovil("chat");
-                      setMensajesNoLeidos(0);
-                    }}
-                    className={`flex-1 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer relative ${
-                      pestanaMovil === "chat"
-                        ? "bg-white text-emerald-800 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    <MessageSquare size={14} className={pestanaMovil === "chat" ? "text-emerald-600" : "text-slate-500"} />
-                    <span>Chat en Vivo</span>
-                    {mensajesNoLeidos > 0 && (
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse ml-0.5" />
-                    )}
-                  </button>
                 </div>
 
-                {/* CONTENIDO DE PESTAÑAS EN MÓVIL (< md) */}
-                <div className="md:hidden w-full">
-                  {pestanaMovil === "participantes" && (
-                    <div className="w-full rounded-2xl bg-white border border-slate-200 p-3.5 space-y-2 shadow-xs">
-                      <div className="flex justify-between items-center text-xs font-bold text-slate-800 pb-1 border-b border-slate-100">
-                        <span className="flex items-center gap-1.5 text-slate-900">
-                          <Users size={14} className="text-emerald-600" />
-                          <span>Compañeros en Sala ({listaEstudiantesActivos.length})</span>
-                        </span>
-                        <span className="text-[10px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                          En vivo
-                        </span>
-                      </div>
-
-                      {listaEstudiantesActivos.length === 0 ? (
-                        <div className="py-4 text-center text-slate-400 text-xs font-medium">
-                          Sin otros alumnos conectados aún
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
-                          {listaEstudiantesActivos.map((est, i) => {
-                            const st = obtenerDatosEstado(est.emocion);
-                            const estKey = est.id || est.nombre;
-                            return (
-                              <div
-                                key={estKey || i}
-                                className="p-2 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs hover:border-slate-300 transition-all shadow-2xs gap-2"
-                              >
-                                <div className="flex items-center gap-2 truncate min-w-0">
-                                  <span className={`w-2 h-2 rounded-full ${st.dot} shrink-0`} />
-                                  <div className="truncate">
-                                    <span className="font-bold text-slate-800 block text-xs truncate">{(est.nombre || "Estudiante")}</span>
-                                    <span className="text-[10px] text-slate-500 font-mono">{est.atencion}% atención</span>
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <span className={`px-1.5 py-0.5 rounded-md font-bold text-[9px] border ${st.badge}`}>
-                                    {st.emoji} {st.nombre}
-                                  </span>
-                                  {rol === "docente" && (
-                                    <button
-                                      onClick={() => enviarIntervencionRapida(est)}
-                                      className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[10px] flex items-center gap-1 transition-all shadow-xs cursor-pointer active:scale-95"
-                                      title={`Enviar intervención a ${est.nombre || "Estudiante"}`}
-                                    >
-                                      <Sparkles size={11} />
-                                      <span>{intervencionEnviadaA === estKey ? "¡Enviado!" : "Intervenir"}</span>
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+                {/* Barra compacta de estado emocional en móvil (ancho completo, sin aplastar la cámara) */}
+                {rol === "estudiante" && (
+                  <div className="md:hidden rounded-2xl bg-white border border-slate-200 px-2.5 py-2 shadow-2xs flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[10px]">
+                      <span className="text-slate-500 font-medium truncate">
+                        {iaPrediccionInfo?.motivo || "Detección facial activa"}
+                      </span>
+                      {modeloCargado && (
+                        <button
+                          type="button"
+                          onClick={() => modeloIaRef.current?.resetCalibration?.()}
+                          className="shrink-0 text-[9px] text-emerald-700 bg-emerald-50 font-semibold px-2 py-0.5 rounded-full border border-emerald-200 cursor-pointer"
+                        >
+                          Recalibrar
+                        </button>
                       )}
                     </div>
-                  )}
-
-                  {pestanaMovil === "chat" && (
-                    <div className="w-full h-96 rounded-2xl bg-white border border-slate-200 overflow-hidden shadow-xs">
-                      <ChatEnVivo
-                        aulaId={aulaId}
-                        usuario={usuario}
-                        rol={rol}
-                        wsRef={wsRef}
-                        mensajes={mensajesChat}
-                        onEnviarMensaje={handleEnviarMensajeChat}
-                        temaClase={clase?.nombre || "Modelado BIM & Revit"}
-                      />
+                    <div className="grid grid-cols-4 gap-1">
+                      {[
+                        { id: "Atento", label: "Atento", emoji: "🎯" },
+                        { id: "Distraído", label: "Distraído", emoji: "📱" },
+                        { id: "Triste", label: "Triste", emoji: "😢" },
+                        { id: "Alegre", label: "Alegre", emoji: "😊" }
+                      ].map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => cambiarEstadoManual(st.id)}
+                          className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
+                            emocionActual === st.id
+                              ? "bg-slate-900 text-white border-slate-900 shadow-xs"
+                              : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                          }`}
+                        >
+                          <span>{st.emoji}</span>
+                          <span className="truncate">{st.label}</span>
+                        </button>
+                      ))}
                     </div>
-                  )}
+                  </div>
+                )}
+
+                {/* 3. NAVEGACIÓN LIMPIA Y ORDENADA POR PESTAÑAS EN MÓVIL (< md): CHAT EN VIVO | ASESOR IA | SALA */}
+                <div
+                  ref={seccionTabsMovilRef}
+                  className="md:hidden flex flex-col gap-2 w-full"
+                >
+                  <div className="grid grid-cols-3 bg-slate-100 p-1 rounded-2xl border border-slate-200 shadow-2xs w-full gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPestanaMovil("chat");
+                        setMensajesNoLeidos(0);
+                      }}
+                      className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer relative ${
+                        pestanaMovil === "chat"
+                          ? "bg-white text-emerald-800 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      <MessageSquare size={13} className={pestanaMovil === "chat" ? "text-emerald-600 shrink-0" : "text-slate-500 shrink-0"} />
+                      <span className="truncate">Chat en Vivo</span>
+                      {mensajesNoLeidos > 0 && pestanaMovil !== "chat" && (
+                        <span className="min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center">
+                          {mensajesNoLeidos}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPestanaMovil("ia")}
+                      className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                        pestanaMovil === "ia"
+                          ? "bg-white text-emerald-800 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      <GraduationCap size={13} className={pestanaMovil === "ia" ? "text-emerald-600 shrink-0" : "text-slate-500 shrink-0"} />
+                      <span className="truncate">Asesor IA</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPestanaMovil("participantes")}
+                      className={`py-2 px-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                        pestanaMovil === "participantes"
+                          ? "bg-white text-emerald-800 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      <Users size={13} className={pestanaMovil === "participantes" ? "text-emerald-600 shrink-0" : "text-slate-500 shrink-0"} />
+                      <span className="truncate">Sala ({listaEstudiantesActivos.length + 1})</span>
+                    </button>
+                  </div>
+
+                  {/* CONTENIDO DE PESTAÑAS EN MÓVIL (< md) */}
+                  <div className="w-full">
+                    {pestanaMovil === "chat" && (
+                      <div className="w-full h-[430px] rounded-2xl bg-white border border-slate-200 overflow-hidden shadow-xs flex flex-col">
+                        <ChatEnVivo
+                          aulaId={aulaId}
+                          usuario={usuario}
+                          rol={rol}
+                          wsRef={wsRef}
+                          mensajes={mensajesChat}
+                          onEnviarMensaje={handleEnviarMensajeChat}
+                          temaClase={clase?.nombre || "Modelado BIM & Revit"}
+                        />
+                      </div>
+                    )}
+
+                    {pestanaMovil === "ia" && (
+                      <div className="w-full h-[450px] rounded-2xl bg-white border border-slate-200 overflow-hidden shadow-xs flex flex-col">
+                        <ChatAgent
+                          rol={rol}
+                          roomId={aulaId}
+                          userId={usuario?.id || null}
+                          softwareInicial={clase?.software || null}
+                          temaClase={clase?.nombre || "Modelado BIM & Revit"}
+                          usuario={usuario?.correo || usuario?.email || usuario?.nombre || "participante@ingeeduca.pe"}
+                          onEnviarAlChatAula={rol === "docente" ? (textoIa) => {
+                            const horaStr = new Date().toLocaleTimeString("es-PE", { hour: "2-digit", minute: "2-digit", hour12: false });
+                            const nuevoMsg = {
+                              id: `ia-doc-${Date.now()}`,
+                              remitente: usuario?.nombre || "Docente Titular",
+                              correo: usuario?.correo || usuario?.email || "docente@ingeeduca.edu.pe",
+                              rol: "docente",
+                              texto: textoIa,
+                              hora: horaStr,
+                              timestamp: Date.now()
+                            };
+                            handleEnviarMensajeChat(nuevoMsg);
+                            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                              wsRef.current.send(JSON.stringify({ tipo: "chat_mensaje", aula_id: aulaId, mensaje: nuevoMsg }));
+                            }
+                            fetch(`${API_URL}/api/salas/${aulaId}/mensajes`, {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify(nuevoMsg)
+                            }).catch(() => {});
+                          } : null}
+                        />
+                      </div>
+                    )}
+
+                    {pestanaMovil === "participantes" && (
+                      <div className="w-full rounded-2xl bg-white border border-slate-200 p-3.5 space-y-2 shadow-xs">
+                        <div className="flex justify-between items-center text-xs font-bold text-slate-800 pb-1 border-b border-slate-100">
+                          <span className="flex items-center gap-1.5 text-slate-900">
+                            <Users size={14} className="text-emerald-600" />
+                            <span>Compañeros en Sala ({listaEstudiantesActivos.length})</span>
+                          </span>
+                          <span className="text-[10px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                            En vivo
+                          </span>
+                        </div>
+
+                        {listaEstudiantesActivos.length === 0 ? (
+                          <div className="py-5 text-center text-slate-400 text-xs font-medium">
+                            Sin otros alumnos conectados aún
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                            {listaEstudiantesActivos.map((est, i) => {
+                              const st = obtenerDatosEstado(est.emocion);
+                              const estKey = est.id || est.nombre;
+                              return (
+                                <div
+                                  key={estKey || i}
+                                  className="p-2 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs hover:border-slate-300 transition-all shadow-2xs gap-2"
+                                >
+                                  <div className="flex items-center gap-2 truncate min-w-0">
+                                    <span className={`w-2 h-2 rounded-full ${st.dot} shrink-0`} />
+                                    <div className="truncate">
+                                      <span className="font-bold text-slate-800 block text-xs truncate">{(est.nombre || "Estudiante")}</span>
+                                      <span className="text-[10px] text-slate-500 font-mono">{est.atencion}% atención</span>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className={`px-1.5 py-0.5 rounded-md font-bold text-[9px] border ${st.badge}`}>
+                                      {st.emoji} {st.nombre}
+                                    </span>
+                                    {rol === "docente" && (
+                                      <button
+                                        onClick={() => enviarIntervencionRapida(est)}
+                                        className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[10px] flex items-center gap-1 transition-all shadow-xs cursor-pointer active:scale-95"
+                                        title={`Enviar intervención a ${est.nombre || "Estudiante"}`}
+                                      >
+                                        <Sparkles size={11} />
+                                        <span>{intervencionEnviadaA === estKey ? "¡Enviado!" : "Intervenir"}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* 3. RESUMEN RÁPIDO DE PARTICIPANTES EN ESCRITORIO (md:flex) */}
@@ -3424,41 +3629,41 @@ export default function AulaVirtual({
               {/* 1. Micrófono */}
               <button
                 onClick={() => setMicActivo(!micActivo)}
-                className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                   micActivo
                     ? "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
                     : "bg-rose-600 text-white shadow-rose-600/30"
                 }`}
                 title={micActivo ? "Silenciar micrófono" : "Activar micrófono"}
               >
-                {micActivo ? <Mic size={18} /> : <MicOff size={18} />}
+                {micActivo ? <Mic size={17} /> : <MicOff size={17} />}
               </button>
 
               {/* 2. Cámara */}
               <button
                 onClick={handleToggleCamara}
-                className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                   camaraActiva
                     ? "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
                     : "bg-rose-600 text-white shadow-rose-600/30"
                 }`}
                 title={camaraActiva ? "Apagar cámara" : "Encender cámara"}
               >
-                {camaraActiva ? <Video size={18} /> : <VideoOff size={18} />}
+                {camaraActiva ? <Video size={17} /> : <VideoOff size={17} />}
               </button>
 
               {/* 3. Compartir Pantalla / Levantar la Mano */}
               {rol === "docente" ? (
                 <button
                   onClick={handleToggleScreenShare}
-                  className={`relative w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                  className={`relative w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                     streamPantallaRef.current || (pantallaCompartida && presentadorActual.esTuPantalla && presentadorActual.tipo === "real")
                       ? "bg-rose-600 text-white shadow-rose-600/30 border border-rose-500"
                       : "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
                   }`}
                   title="Compartir pantalla"
                 >
-                  <Monitor size={18} />
+                  <Monitor size={17} />
                   {(streamPantallaRef.current || (pantallaCompartida && presentadorActual.esTuPantalla && presentadorActual.tipo === "real")) && (
                     <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-rose-500 border-2 border-white animate-pulse" />
                   )}
@@ -3466,50 +3671,60 @@ export default function AulaVirtual({
               ) : (
                 <button
                   onClick={handleLevantarMano}
-                  className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                  className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                     manoLevantada
                       ? "bg-amber-500 text-white shadow-amber-500/30 animate-pulse"
                       : "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
                   }`}
                   title={manoLevantada ? "Bajar mano" : "Levantar la mano"}
                 >
-                  <Hand size={18} />
+                  <Hand size={17} />
                 </button>
               )}
 
-              {/* 4. Chat con contador */}
+              {/* 4. Chat en Vivo con contador */}
               <button
-                onClick={() => {
-                  setPestanaMovil("chat");
-                  setMensajesNoLeidos(0);
-                }}
-                className={`relative w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                onClick={() => abrirPestanaMovil("chat")}
+                className={`relative w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                   pestanaMovil === "chat"
                     ? "bg-emerald-600 text-white shadow-emerald-600/30"
                     : "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
                 }`}
                 title="Abrir Chat en Vivo"
               >
-                <MessageSquare size={18} />
-                {mensajesNoLeidos > 0 && (
+                <MessageSquare size={17} />
+                {mensajesNoLeidos > 0 && pestanaMovil !== "chat" && (
                   <span className="absolute -top-1 -right-1 bg-rose-500 text-white font-mono text-[9px] w-4 h-4 rounded-full flex items-center justify-center font-black animate-pulse shadow-xs">
                     {mensajesNoLeidos}
                   </span>
                 )}
               </button>
 
+              {/* 5. Asesor IA (ChatBot) */}
+              <button
+                onClick={() => abrirPestanaMovil("ia")}
+                className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                  pestanaMovil === "ia"
+                    ? "bg-emerald-600 text-white shadow-emerald-600/30"
+                    : "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
+                }`}
+                title="Abrir Asesor IA (ChatBot)"
+              >
+                <GraduationCap size={17} />
+              </button>
+
               {/* Botón ••• Más (reacciones, ajustes de cámara, ficha IA) */}
               <div className="relative">
                 <button
                   onClick={() => setMostrarMenuMasMovil(!mostrarMenuMasMovil)}
-                  className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                  className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                     mostrarMenuMasMovil
                       ? "bg-slate-900 text-white"
                       : "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
                   }`}
                   title="Más opciones"
                 >
-                  <MoreHorizontal size={18} />
+                  <MoreHorizontal size={17} />
                 </button>
 
                 {mostrarMenuMasMovil && (
@@ -3576,13 +3791,13 @@ export default function AulaVirtual({
                 )}
               </div>
 
-              {/* 5. Botón Rojo: Colgar / Salir */}
+              {/* 6. Botón Rojo: Colgar / Salir */}
               <button
                 onClick={handleAbandonarSala}
-                className="w-11 h-11 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center shadow-md shadow-rose-600/20 transition-all cursor-pointer active:scale-95"
+                className="w-10 h-10 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center shadow-md shadow-rose-600/20 transition-all cursor-pointer active:scale-95"
                 title="Salir del aula"
               >
-                <PhoneOff size={18} />
+                <PhoneOff size={17} />
               </button>
             </div>
 
@@ -4469,6 +4684,41 @@ export default function AulaVirtual({
                 <span>Continuar con la sesión de clase</span>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Visor de Pantalla Completa para Celular (Zoom de Pantalla Compartida) */}
+      {pantallaZoomMovil && presentadorActual.tipo === "real" && (
+        <div className="fixed inset-0 z-[100] bg-slate-950/98 backdrop-blur-md flex flex-col">
+          <div className="flex items-center justify-between px-4 py-3 bg-slate-900 border-b border-slate-800 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span className="text-xs font-bold text-white truncate">
+                {presentadorActual.nombre || nombreDocente} • Pantalla en Vivo
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPantallaZoomMovil(false)}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700 cursor-pointer shrink-0"
+            >
+              <Minimize2 size={14} />
+              <span>Cerrar</span>
+            </button>
+          </div>
+          <div className="flex-1 flex items-center justify-center p-2 overflow-auto">
+            {pantallaFrame ? (
+              <img
+                src={pantallaFrame}
+                alt="Pantalla compartida en pantalla completa"
+                className="max-w-full max-h-full object-contain select-none rounded-lg"
+              />
+            ) : (
+              <div className="text-slate-300 text-xs text-center p-6">
+                Sincronizando fotograma en vivo...
+              </div>
+            )}
           </div>
         </div>
       )}

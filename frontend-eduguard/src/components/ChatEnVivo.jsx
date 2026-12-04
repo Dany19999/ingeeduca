@@ -181,7 +181,7 @@ function ChatEnVivo({
   return (
     <div className="flex flex-col h-full bg-slate-50 md:border-l border-slate-200 select-none overflow-hidden">
       {/* Header del Chat */}
-      <div className="p-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 shadow-2xs">
+      <div className="px-3 py-2.5 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 shadow-2xs">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
             <MessageSquare size={16} />
@@ -229,7 +229,7 @@ function ChatEnVivo({
       </div>
 
       {/* Área de Mensajes */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-0 bg-slate-50/60">
+      <div className="flex-1 overflow-y-auto px-3 py-3 sm:p-3.5 space-y-2.5 sm:space-y-3 min-h-0 bg-slate-50/60">
         {mensajesLocales.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
             <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200 text-emerald-600 flex items-center justify-center mb-2.5 shadow-xs">
@@ -333,15 +333,15 @@ function ChatEnVivo({
           placeholder={
             rol === "docente"
               ? "Instrucción o mensaje a la clase..."
-              : "Pregunta al docente y compañeros..."
+              : "Escribe un mensaje al aula..."
           }
-          className="flex-1 px-3 py-2 rounded-xl border border-slate-200 focus:outline-hidden focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 text-xs bg-slate-50/70 text-slate-800 placeholder-slate-400 transition-all"
+          className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 focus:outline-hidden focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 text-[13px] sm:text-xs bg-slate-50/70 text-slate-800 placeholder-slate-400 transition-all"
         />
 
         <button
           type="submit"
           disabled={!textoMensaje.trim()}
-          className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-all cursor-pointer shadow-xs active:scale-95 shrink-0"
+          className="p-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-all cursor-pointer shadow-xs active:scale-95 shrink-0"
           title="Enviar mensaje"
         >
           <Send size={15} />

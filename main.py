@@ -779,10 +779,21 @@ class SalaManager:
     def obtener_estado(self, aula_id: str) -> dict:
         sala = self.get_or_create_sala(aula_id)
         self.limpiar_inactivos(aula_id)
+        pantalla_activa = sala["pantalla"]
+        # Si esta sala no tiene pantalla compartida pero otra sala activa sí está transmitiendo,
+        # heredarla para que los alumnos que entran desde celular (o con otro código de sala) la vean al instante.
+        if not pantalla_activa.get("isSharing"):
+            ahora = time.time()
+            for other_aid, other_sala in list(self.salas.items()):
+                if other_aid != aula_id:
+                    other_p = other_sala.get("pantalla") or {}
+                    if other_p.get("isSharing") and (ahora - float(other_p.get("updated_at") or 0)) < 45:
+                        pantalla_activa = other_p
+                        break
         return {
             "aula_id": aula_id,
             "participantes": list(sala["participantes"].values()),
-            "pantalla": sala["pantalla"],
+            "pantalla": pantalla_activa,
             "mensajes": sala.get("mensajes", [])
         }
 
@@ -887,7 +898,7 @@ async def registrar_presencia_sala(aula_id: str, req: PresenciaRequest, db: Sess
 
 @app.post("/api/salas/{aula_id}/pantalla")
 async def actualizar_pantalla_sala(aula_id: str, req: PantallaCompartidaRequest):
-    """Actualiza el estado y fotograma en vivo de pantalla compartida de la sala."""
+    """Actualiza el estado y fotograma en vivo de pantalla compartida de la sala y salas vinculadas."""
     datos_p = req.model_dump() if hasattr(req, "model_dump") else req.dict()
     pantalla = sala_manager.actualizar_pantalla(aula_id, datos_p)
     ev_p = {
@@ -895,11 +906,11 @@ async def actualizar_pantalla_sala(aula_id: str, req: PantallaCompartidaRequest)
         "pantalla": pantalla
     }
     await sala_manager.broadcast(aula_id, ev_p)
-    if not req.isSharing:
-        for other_aid in list(sala_manager.active_websockets.keys()):
-            if other_aid != aula_id:
-                sala_manager.actualizar_pantalla(other_aid, datos_p)
-                await sala_manager.broadcast(other_aid, ev_p)
+    salas_destino = set(sala_manager.active_websockets.keys()) | set(sala_manager.salas.keys())
+    for other_aid in list(salas_destino):
+        if other_aid != aula_id:
+            sala_manager.actualizar_pantalla(other_aid, datos_p)
+            await sala_manager.broadcast(other_aid, ev_p)
     return {"ok": True, "pantalla": pantalla}
 
 @app.post("/api/salas/{aula_id}/camara")
@@ -1002,11 +1013,11 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                     "pantalla": pantalla
                 }
                 await sala_manager.broadcast(aula_id, ev_pantalla)
-                if not pantalla.get("isSharing", False):
-                    for other_aid in list(sala_manager.active_websockets.keys()):
-                        if other_aid != aula_id:
-                            sala_manager.actualizar_pantalla(other_aid, pantalla_info)
-                            await sala_manager.broadcast(other_aid, ev_pantalla)
+                salas_destino = set(sala_manager.active_websockets.keys()) | set(sala_manager.salas.keys())
+                for other_aid in list(salas_destino):
+                    if other_aid != aula_id:
+                        sala_manager.actualizar_pantalla(other_aid, pantalla_info)
+                        await sala_manager.broadcast(other_aid, ev_pantalla)
 
             elif tipo == "reaccion":
                 emoji = datos.get("emoji")
@@ -1082,13 +1093,35 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                     pass
 
             elif tipo in ["STREAM_VIDEO_DOCENTE", "STREAM_VIDEO_ESTUDIANTE", "pantalla_frame"]:
+                # Si es un fotograma de pantalla compartida, conservar el último frame en memoria para alumnos tardíos/móviles
+                if tipo == "pantalla_frame" and datos.get("frame"):
+                    sala_actual = sala_manager.get_or_create_sala(aula_id)
+                    p_actual = sala_actual.get("pantalla") or {}
+                    nuevo_p = {
+                        "isSharing": True,
+                        "presentador": datos.get("presentador") or p_actual.get("presentador") or {
+                            "id": "docente-titular",
+                            "nombre": "Docente Titular",
+                            "rol": "docente",
+                            "tipo": "real"
+                        },
+                        "frame": datos.get("frame"),
+                        "software": datos.get("software") or p_actual.get("software") or "Pantalla Compartida",
+                        "titulo": datos.get("titulo") or p_actual.get("titulo") or "Transmisión en Directo",
+                        "updated_at": time.time()
+                    }
+                    sala_actual["pantalla"] = nuevo_p
+                    for other_aid in list(sala_manager.salas.keys()):
+                        if other_aid != aula_id:
+                            sala_manager.salas[other_aid]["pantalla"] = nuevo_p
+
                 # Retransmitir streams de video y pantalla en tiempo real a todos los clientes de la sala y salas vinculadas
                 await sala_manager.broadcast(aula_id, datos)
                 for other_aid in list(sala_manager.active_websockets.keys()):
                     if other_aid != aula_id:
                         await sala_manager.broadcast(other_aid, datos)
                 # Si es apagado de cámara (paquete liviano), notificar también al canal de alertas docente
-                if datos.get("camara_activa") is False or not datos.get("stream_data"):
+                if tipo != "pantalla_frame" and (datos.get("camara_activa") is False or not datos.get("stream_data")):
                     try:
                         await alerta_manager.broadcast(aula_id, datos)
                         if aula_id != "AULA-101":

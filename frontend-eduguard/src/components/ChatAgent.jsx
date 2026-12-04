@@ -604,19 +604,27 @@ As_mín = (0.7 · √f'c / fy) · bw · d
   return (
     <div className="card-obsidian flex flex-col h-full shadow-lg overflow-hidden border border-slate-200 bg-white">
       {/* 1. Header limpio según Rol */}
-      <div className="px-4 py-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center shadow-sm font-bold shrink-0">
-            {esDocente ? <Sparkles size={16} /> : <GraduationCap size={17} />}
+      <div className="px-3 sm:px-4 py-2.5 sm:py-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-700 text-white flex items-center justify-center shadow-sm font-bold shrink-0">
+            {esDocente ? <Sparkles size={15} /> : <GraduationCap size={16} />}
           </div>
-          <h3 className="text-sm font-bold text-slate-900 leading-tight truncate">
-            {esDocente ? "Asistente de Cátedra IA" : "Asesor Académico en Vivo"}
-          </h3>
+          <div className="min-w-0">
+            <h3 className="text-xs sm:text-sm font-bold text-slate-900 leading-tight truncate">
+              {esDocente ? "Asistente de Cátedra IA" : "Asesor Académico IA"}
+            </h3>
+            <p className="text-[10px] text-slate-500 font-mono truncate">
+              {softwareActivo} • RNE Perú
+            </p>
+          </div>
         </div>
+        <span className="shrink-0 text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+          IA Activa
+        </span>
       </div>
 
       {/* 2. Área de Conversación */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-slate-50/70">
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3 sm:space-y-4 bg-slate-50/70">
         {mensajes.map((m, idx) => {
           const esUsuario = m.autor === "usuario";
           const esperandoPrimerChunk = m.streaming && !m.texto;
@@ -624,20 +632,20 @@ As_mín = (0.7 · √f'c / fy) · bw · d
           return (
             <div
               key={m.id || idx}
-              className={`flex gap-3 items-start ${esUsuario ? "flex-row-reverse" : "flex-row"}`}
+              className={`flex gap-2 sm:gap-3 items-start ${esUsuario ? "flex-row-reverse" : "flex-row"}`}
             >
               <div
-                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 shadow-sm font-bold text-xs ${
+                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-xl flex items-center justify-center shrink-0 shadow-sm font-bold text-xs ${
                   esUsuario
                     ? "bg-gradient-to-tr from-cyan-600 to-blue-600 text-white"
                     : "bg-gradient-to-tr from-emerald-600 to-teal-700 text-white shadow-emerald-600/20"
                 }`}
               >
-                {esUsuario ? <User size={15} /> : <GraduationCap size={15} />}
+                {esUsuario ? <User size={14} /> : <GraduationCap size={14} />}
               </div>
 
               <div
-                className={`max-w-[88%] sm:max-w-[80%] rounded-2xl p-3.5 sm:p-4 shadow-xs text-xs sm:text-sm leading-relaxed ${
+                className={`max-w-[88%] sm:max-w-[82%] rounded-2xl p-3 sm:p-3.5 shadow-xs text-xs sm:text-sm leading-relaxed ${
                   esUsuario
                     ? "bg-gradient-to-r from-emerald-600 to-teal-700 text-white rounded-tr-xs shadow-sm"
                     : "bg-white border border-slate-200/90 text-slate-800 rounded-tl-xs hover:border-emerald-400/50 transition-colors"
@@ -712,10 +720,11 @@ As_mín = (0.7 · √f'c / fy) · bw · d
       </div>
 
       {/* 3. Chips de Preguntas Rápidas Contextuales según Sala y Rol */}
-      <div className="px-4 py-2 bg-white border-t border-slate-200 overflow-x-auto flex items-center gap-2 text-xs shrink-0">
-        <span className="text-[11px] font-bold text-slate-500 shrink-0 flex items-center gap-1">
-          <BookOpen size={13} className="text-emerald-600" />
-          {esDocente ? "Acciones rápidas:" : "Preguntas rápidas:"}
+      <div className="px-3 sm:px-4 py-1.5 sm:py-2 bg-white border-t border-slate-200 overflow-x-auto no-scrollbar flex items-center gap-1.5 sm:gap-2 text-xs shrink-0">
+        <span className="text-[10px] sm:text-[11px] font-bold text-slate-500 shrink-0 flex items-center gap-1">
+          <BookOpen size={12} className="text-emerald-600" />
+          <span className="hidden sm:inline">{esDocente ? "Acciones rápidas:" : "Preguntas rápidas:"}</span>
+          <span className="sm:hidden">Rápido:</span>
         </span>
         {sugerenciasActivas.map((sug, i) => (
           <button
@@ -723,7 +732,7 @@ As_mín = (0.7 · √f'c / fy) · bw · d
             type="button"
             disabled={enviando}
             onClick={() => enviarConsulta(sug)}
-            className="shrink-0 px-3 py-1 rounded-full bg-slate-100 border border-slate-200 hover:border-emerald-400 hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 font-medium text-[11px] transition-all cursor-pointer truncate max-w-[290px] disabled:opacity-50"
+            className="shrink-0 px-2.5 sm:px-3 py-1 rounded-full bg-slate-100 border border-slate-200 hover:border-emerald-400 hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 font-medium text-[10.5px] sm:text-[11px] transition-all cursor-pointer truncate max-w-[215px] sm:max-w-[290px] disabled:opacity-50"
             title={sug}
           >
             {sug}
@@ -732,26 +741,27 @@ As_mín = (0.7 · √f'c / fy) · bw · d
       </div>
 
       {/* 4. Barra de Envío */}
-      <form onSubmit={handleSubmit} className="p-3 sm:p-3.5 bg-white border-t border-slate-200 flex items-center gap-2.5 shrink-0">
+      <form onSubmit={handleSubmit} className="p-2.5 sm:p-3.5 bg-white border-t border-slate-200 flex items-center gap-2 shrink-0">
         <input
           type="text"
           value={nuevoTexto}
           onChange={(e) => setNuevoTexto(e.target.value)}
           placeholder={
             esDocente
-              ? "Pide una pregunta detonadora, pausa activa o resumen RNE para tu clase..."
-              : `Consulta sobre ${softwareActivo}, normas RNE (E.060/E.030/G.050), DG-2018 o APU...`
+              ? "Pide pregunta detonadora, pausa activa o resumen RNE..."
+              : `Consulta sobre ${softwareActivo}, RNE, DG-2018 o APU...`
           }
-          className="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-900 placeholder-slate-400 outline-none focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-500/20 transition-all font-medium"
+          className="flex-1 min-w-0 bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 sm:px-3.5 sm:py-2.5 text-[13px] sm:text-sm text-slate-900 placeholder-slate-400 outline-none focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-500/20 transition-all font-medium"
         />
 
         <button
           type="submit"
           disabled={!nuevoTexto.trim() || enviando}
-          className="btn-emerald py-2.5 px-4 text-xs font-bold shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm flex items-center gap-1.5"
+          className="btn-emerald py-2 px-3 sm:py-2.5 sm:px-4 text-xs font-bold shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm flex items-center gap-1.5"
+          title="Enviar consulta al Asesor IA"
         >
-          <span>{enviando ? "Analizando..." : "Preguntar"}</span>
-          <Send size={14} />
+          <span className="hidden sm:inline">{enviando ? "Analizando..." : "Preguntar"}</span>
+          <Send size={15} />
         </button>
       </form>
     </div>
