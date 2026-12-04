@@ -100,18 +100,17 @@ function BloqueFormula({ formula, esUsuario }) {
   const [copiado, setCopiado] = useState(false);
 
   const copiar = () => {
-    navigator.clipboard?.writeText(formula).catch(() => {});
+    navigator.clipboard?.writeText(formula).catch(() => { });
     setCopiado(true);
     setTimeout(() => setCopiado(false), 1800);
   };
 
   return (
     <div
-      className={`my-1.5 px-3 py-2 rounded-xl font-mono text-[11px] sm:text-xs flex items-center justify-between gap-2 border ${
-        esUsuario
+      className={`my-1.5 px-3 py-2 rounded-xl font-mono text-[11px] sm:text-xs flex items-center justify-between gap-2 border ${esUsuario
           ? "bg-white/15 border-white/25 text-white"
           : "bg-slate-900 text-emerald-300 border-slate-800 shadow-2xs"
-      }`}
+        }`}
     >
       <span className="overflow-x-auto whitespace-pre-wrap break-words font-semibold">
         {formula}
@@ -176,9 +175,8 @@ function MensajeContenido({ texto, esUsuario, streaming }) {
           return (
             <div key={idx} className="flex items-start gap-2.5 my-1">
               <span
-                className={`w-5 h-5 rounded-full flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5 ${
-                  esUsuario ? "bg-white/20 text-white" : "bg-emerald-100 text-emerald-800 border border-emerald-200"
-                }`}
+                className={`w-5 h-5 rounded-full flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5 ${esUsuario ? "bg-white/20 text-white" : "bg-emerald-100 text-emerald-800 border border-emerald-200"
+                  }`}
               >
                 {matchNum[1]}
               </span>
@@ -582,7 +580,7 @@ As_mín = (0.7 · √f'c / fy) · bw · d
   };
 
   const handleCopiar = (texto, idx) => {
-    navigator.clipboard?.writeText(sanitizarTextoMatematico(texto)).catch(() => {});
+    navigator.clipboard?.writeText(sanitizarTextoMatematico(texto)).catch(() => { });
     setCopiadoIdx(idx);
     setTimeout(() => setCopiadoIdx(null), 2000);
   };
@@ -635,26 +633,23 @@ As_mín = (0.7 · √f'c / fy) · bw · d
               className={`flex gap-2 sm:gap-3 items-start ${esUsuario ? "flex-row-reverse" : "flex-row"}`}
             >
               <div
-                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-xl flex items-center justify-center shrink-0 shadow-sm font-bold text-xs ${
-                  esUsuario
+                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-xl flex items-center justify-center shrink-0 shadow-sm font-bold text-xs ${esUsuario
                     ? "bg-gradient-to-tr from-cyan-600 to-blue-600 text-white"
                     : "bg-gradient-to-tr from-emerald-600 to-teal-700 text-white shadow-emerald-600/20"
-                }`}
+                  }`}
               >
                 {esUsuario ? <User size={14} /> : <GraduationCap size={14} />}
               </div>
 
               <div
-                className={`max-w-[88%] sm:max-w-[82%] rounded-2xl p-3 sm:p-3.5 shadow-xs text-xs sm:text-sm leading-relaxed ${
-                  esUsuario
+                className={`max-w-[88%] sm:max-w-[82%] rounded-2xl p-3 sm:p-3.5 shadow-xs text-xs sm:text-sm leading-relaxed ${esUsuario
                     ? "bg-gradient-to-r from-emerald-600 to-teal-700 text-white rounded-tr-xs shadow-sm"
                     : "bg-white border border-slate-200/90 text-slate-800 rounded-tl-xs hover:border-emerald-400/50 transition-colors"
-                }`}
+                  }`}
               >
                 <div
-                  className={`flex items-center justify-between gap-3 text-[11px] pb-1.5 mb-2 border-b ${
-                    esUsuario ? "text-emerald-100 border-white/20" : "text-slate-400 border-slate-100"
-                  }`}
+                  className={`flex items-center justify-between gap-3 text-[11px] pb-1.5 mb-2 border-b ${esUsuario ? "text-emerald-100 border-white/20" : "text-slate-400 border-slate-100"
+                    }`}
                 >
                   <span className="font-bold flex items-center gap-1.5">
                     {esUsuario ? "Tú" : esDocente ? "Asistente de Cátedra" : "Asesor Académico"}
@@ -699,11 +694,10 @@ As_mín = (0.7 · √f'c / fy) · bw · d
                       <button
                         type="button"
                         onClick={() => handlePublicarEnChat(m.texto, idx)}
-                        className={`px-2.5 py-1 rounded-lg font-bold flex items-center gap-1 transition-all cursor-pointer border ${
-                          mensajesEnviadosAlAula[idx]
+                        className={`px-2.5 py-1 rounded-lg font-bold flex items-center gap-1 transition-all cursor-pointer border ${mensajesEnviadosAlAula[idx]
                             ? "bg-emerald-600 text-white border-emerald-600"
                             : "bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200"
-                        }`}
+                          }`}
                       >
                         {mensajesEnviadosAlAula[idx] ? <Check size={11} /> : <MessageSquare size={11} />}
                         <span>{mensajesEnviadosAlAula[idx] ? "Enviado al aula" : "Enviar al Chat del Aula"}</span>
@@ -740,8 +734,8 @@ As_mín = (0.7 · √f'c / fy) · bw · d
         ))}
       </div>
 
-      {/* 4. Barra de Envío */}
-      <form onSubmit={handleSubmit} className="p-2.5 sm:p-3.5 bg-white border-t border-slate-200 flex items-center gap-2 shrink-0">
+      {/* 4. Barra de Envío con safe-area para navegadores móviles */}
+      <form onSubmit={handleSubmit} className="px-2.5 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] sm:p-3.5 bg-white border-t border-slate-200 flex items-center gap-2 shrink-0">
         <input
           type="text"
           value={nuevoTexto}

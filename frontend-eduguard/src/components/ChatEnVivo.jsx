@@ -320,10 +320,10 @@ function ChatEnVivo({
         ))}
       </div>
 
-      {/* Input de Mensaje */}
+      {/* Input de Mensaje con safe-area para navegadores móviles */}
       <form
         onSubmit={handleEnviar}
-        className="p-2.5 bg-white border-t border-slate-200 flex items-center gap-2 shrink-0"
+        className="px-2.5 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] bg-white border-t border-slate-200 flex items-center gap-2 shrink-0"
       >
         <input
           ref={inputRef}

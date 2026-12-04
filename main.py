@@ -1037,15 +1037,20 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                     "usuario": usuario_nombre
                 })
 
-            elif tipo in ["INTERVENCION_DOCENTE", "INTERVENCION_COMPLETADA"]:
-                # Retransmitir intervención pedagógica en tiempo real a sala y alertas
+            elif tipo in ["INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE", "INTERVENCION_COMPLETADA"]:
+                # Retransmitir intervención pedagógica explícita del docente en tiempo real a sala y salas vinculadas
                 await sala_manager.broadcast(aula_id, datos)
+                for other_aid in list(sala_manager.active_websockets.keys()):
+                    if other_aid != aula_id:
+                        await sala_manager.broadcast(other_aid, datos)
                 try:
                     await alerta_manager.broadcast(aula_id, datos)
+                    if aula_id != "AULA-101":
+                        await alerta_manager.broadcast("AULA-101", datos)
                 except Exception as ex_b:
                     print(f"[WS Aula Intervencion Broadcast]: {ex_b}")
 
-                # Si el estudiante completó la intervención, actualizar estado en PostgreSQL
+                # Si el estudiante completó/vio la intervención, actualizar estado en PostgreSQL
                 if tipo == "INTERVENCION_COMPLETADA":
                     db_local = SessionLocal()
                     try:
@@ -1348,9 +1353,12 @@ async def websocket_alertas(websocket: WebSocket, room_id: str):
             if tipo_msg == "ping":
                 await websocket.send_json({"tipo": "pong", "timestamp": time.time()})
                 continue
-            elif tipo_msg == "INTERVENCION_DOCENTE":
+            elif tipo_msg in ["INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE"]:
                 await alerta_manager.broadcast(rid, datos)
                 await sala_manager.broadcast(rid, datos)
+                for other_aid in list(sala_manager.active_websockets.keys()):
+                    if other_aid != rid:
+                        await sala_manager.broadcast(other_aid, datos)
             elif tipo_msg == "INTERVENCION_COMPLETADA":
                 db_conn = SessionLocal()
                 try:
@@ -1405,15 +1413,72 @@ async def emitir_alerta_rest(room_id: str, payload: dict, db: Session = Depends(
     return {"status": "ok", "alerta": alerta_dict}
 
 
+async def _emitir_intervencion_docente_comun(room_id: str, payload: dict, db: Session):
+    """Normaliza y retransmite en tiempo real una intervención explícita del docente (web o app móvil)."""
+    rid = str(room_id).strip()
+    subtipo = str(payload.get("tipo") or payload.get("subtipo") or "micro_pausa").strip()
+    if subtipo.upper() in ("INTERVENCION_DOCENTE", "MICRO_PAUSA_DOCENTE"):
+        subtipo = "micro_pausa"
+
+    estudiante_nombre = str(payload.get("estudiante") or "").strip()
+    estudiante_id = payload.get("estudiante_id")
+    if not estudiante_nombre and estudiante_id is not None:
+        try:
+            u = db.query(Usuario).filter(Usuario.id == int(estudiante_id)).first()
+            if u:
+                estudiante_nombre = u.nombre
+        except Exception:
+            pass
+
+    docente_nombre = str(payload.get("docente_nombre") or payload.get("docente") or "Docente Titular").strip()
+    mensaje = str(
+        payload.get("mensaje")
+        or "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la sesión."
+    ).strip()
+    titulo = str(payload.get("titulo") or "Micro-Pausa Pedagógica Sugerida").strip()
+    sugerencia = str(
+        payload.get("sugerencia")
+        or "Puedes consultar una duda rápida al Tutor IA o confirmar para volver a enfocarte."
+    ).strip()
+
+    evento = {
+        **payload,
+        "tipo": "INTERVENCION_DOCENTE",
+        "subtipo": subtipo,
+        "motivo": payload.get("motivo") or subtipo,
+        "aula_id": rid,
+        "estudiante_id": estudiante_id,
+        "estudiante": estudiante_nombre,
+        "docente_nombre": docente_nombre,
+        "titulo": titulo,
+        "mensaje": mensaje,
+        "sugerencia": sugerencia,
+        "origen": "docente",
+        "timestamp": int(time.time() * 1000)
+    }
+
+    await alerta_manager.broadcast(rid, evento)
+    await sala_manager.broadcast(rid, evento)
+    for other_aid in list(sala_manager.active_websockets.keys()):
+        if other_aid != rid:
+            await sala_manager.broadcast(other_aid, evento)
+    if rid != "AULA-101":
+        await alerta_manager.broadcast("AULA-101", evento)
+    return evento
+
+
+@app.post("/api/aulas/{room_id}/intervenir")
+async def intervenir_aula_docente(room_id: str, payload: dict, db: Session = Depends(get_db)):
+    """Endpoint explícito desde la app móvil/web del docente para enviar una Micro-Pausa o intervención en vivo."""
+    evento = await _emitir_intervencion_docente_comun(room_id, payload, db)
+    return {"status": "ok", "ok": True, "intervencion": evento}
+
+
 @app.post("/api/aulas/{room_id}/intervencion")
 async def emitir_intervencion_rest(room_id: str, payload: dict, db: Session = Depends(get_db)):
     """Emite una intervención pedagógica con IA hacia la sala y notifica por WebSockets."""
-    rid = str(room_id).strip()
-    payload["tipo"] = "INTERVENCION_DOCENTE"
-    payload["aula_id"] = rid
-    await alerta_manager.broadcast(rid, payload)
-    await sala_manager.broadcast(rid, payload)
-    return {"status": "ok", "intervencion": payload}
+    evento = await _emitir_intervencion_docente_comun(room_id, payload, db)
+    return {"status": "ok", "ok": True, "intervencion": evento}
 
 
 @app.post("/api/aulas/{room_id}/intervencion-completada")

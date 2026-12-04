@@ -175,7 +175,6 @@ export default function AulaVirtual({
   const [_errorModelo, setErrorModelo] = useState(null);
   const [iaPrediccionInfo, setIaPrediccionInfo] = useState(null);
   const [latenciaMs, setLatenciaMs] = useState(18);
-  const [alertaPedagogica, setAlertaPedagogica] = useState(null);
   const [modalFichaTesis, setModalFichaTesis] = useState(false);
   const [intervencionPedagogica, setIntervencionPedagogica] = useState(null);
   const [mostrarModalIntervencion, setMostrarModalIntervencion] = useState(false);
@@ -635,47 +634,61 @@ export default function AulaVirtual({
     }
   }, [camaraActiva, micActivo]);
 
-  // Manejador centralizado para procesar y desplegar intervenciones pedagógicas del docente
+  // Manejador centralizado para procesar y desplegar intervenciones pedagógicas explícitas del docente
   const procesarEventoIntervencion = useCallback((data) => {
-    console.log("Evento intervención recibido en estudiante:", data);
     if (!data) return;
 
     const payload = data.tipo === "alerta_incidente" && data.alerta ? data.alerta : data;
-    if (payload.tipo !== "INTERVENCION_DOCENTE") return;
+    if (payload.tipo !== "INTERVENCION_DOCENTE" && payload.tipo !== "MICRO_PAUSA_DOCENTE") return;
+    if (rol !== "estudiante") return;
 
     const estObjetivo = (payload.estudiante || "").toLowerCase().trim();
     const miNombre = (usuario?.nombre || "").toLowerCase().trim();
     const miCorreo = (usuario?.email || usuario?.correo || "").toLowerCase().trim();
-    const miId = String(usuario?.id || "");
-    const objId = String(payload.estudiante_id || "");
+    const miId = usuario?.id != null ? String(usuario.id) : "";
+    const objId = payload.estudiante_id != null ? String(payload.estudiante_id).trim() : "";
 
-    const targetAula = String(payload.aula_id || "AULA-101").toUpperCase().trim();
+    const targetAula = String(payload.aula_id || "").toUpperCase().trim();
     const miAula = String(aulaId || "AULA-101").toUpperCase().trim();
     const aulaCoincide = !targetAula || targetAula === miAula || targetAula.includes(miAula) || miAula.includes(targetAula);
 
-    // 1. Coincidencia por ID o nombre parcial
-    const coincideIdentidad = (
-      !estObjetivo ||
-      estObjetivo === "todos" ||
-      (objId && miId && objId === miId) ||
-      (miNombre && (miNombre.includes(estObjetivo) || estObjetivo.includes(miNombre))) ||
-      (miCorreo && (miCorreo.includes(estObjetivo) || estObjetivo.includes(miCorreo)))
+    const esDirigidoATodos = (!estObjetivo || estObjetivo === "todos") && !objId;
+    const coincideId = Boolean(objId && miId && objId === miId);
+    const coincideNombreOCorreo = Boolean(
+      estObjetivo &&
+      estObjetivo !== "todos" &&
+      ((miNombre && (miNombre.includes(estObjetivo) || estObjetivo.includes(miNombre))) ||
+        (miCorreo && (miCorreo.includes(estObjetivo) || estObjetivo.includes(miCorreo))))
     );
 
-    // 2. Si el estudiante se encuentra dentro del aula activa ('AULA-101') o coincide identidad
-    // En entorno de pruebas/desarrollo, si el aula coincide y rol es estudiante, MOSTRAR directamente
-    const debeMostrar = (rol === "estudiante" && (coincideIdentidad || aulaCoincide));
+    const debeMostrar = esDirigidoATodos ? aulaCoincide : (coincideId || coincideNombreOCorreo);
 
     if (debeMostrar) {
-      console.log("-> Mostrando modal de intervención pedagógica en pantalla del estudiante:", payload);
       setIntervencionPedagogica(payload);
       setMostrarModalIntervencion(true);
       setOpcionPreguntaSeleccionada(null);
       setTiempoDescansoVisual(15);
-    } else {
-      console.log("-> Intervención ignorada por filtro de rol/aula:", { rol, coincideIdentidad, aulaCoincide });
+
+      // Registrar también como aviso destacado en el flujo normal del Chat en Vivo
+      const msgTexto = payload.mensaje || "Tu docente te sugiere tomar una breve micro-pausa pedagógica.";
+      const idMsg = `interv_${payload.timestamp || Date.now()}`;
+      setMensajesChat((prev) => {
+        if (prev.some((m) => m.id === idMsg)) return prev;
+        return [
+          ...prev,
+          {
+            id: idMsg,
+            remitente: payload.docente_nombre || clase?.docente || "Docente Titular",
+            rol: "docente",
+            correo: "",
+            texto: `📌 ${payload.titulo || "Micro-Pausa Pedagógica Sugerida"}: ${msgTexto}`,
+            hora: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            timestamp: Date.now()
+          }
+        ];
+      });
     }
-  }, [aulaId, rol, usuario]);
+  }, [aulaId, rol, usuario, clase]);
 
   // Sincronización en tiempo real de la sala (WebSocket + Polling bidireccional)
   useEffect(() => {
@@ -975,7 +988,10 @@ export default function AulaVirtual({
             }
           } else if (
             mensaje.tipo === "INTERVENCION_DOCENTE" ||
-            (mensaje.tipo === "alerta_incidente" && mensaje.alerta?.tipo === "INTERVENCION_DOCENTE")
+            mensaje.tipo === "MICRO_PAUSA_DOCENTE" ||
+            (mensaje.tipo === "alerta_incidente" &&
+              (mensaje.alerta?.tipo === "INTERVENCION_DOCENTE" ||
+                mensaje.alerta?.tipo === "MICRO_PAUSA_DOCENTE"))
           ) {
             procesarEventoIntervencion(mensaje);
           }
@@ -1440,7 +1456,10 @@ export default function AulaVirtual({
             if (data.tipo === "pong") return;
             if (
               data.tipo === "INTERVENCION_DOCENTE" ||
-              (data.tipo === "alerta_incidente" && data.alerta?.tipo === "INTERVENCION_DOCENTE")
+              data.tipo === "MICRO_PAUSA_DOCENTE" ||
+              (data.tipo === "alerta_incidente" &&
+                (data.alerta?.tipo === "INTERVENCION_DOCENTE" ||
+                  data.alerta?.tipo === "MICRO_PAUSA_DOCENTE"))
             ) {
               procesarEventoIntervencion(data);
             } else if (data.tipo === "STREAM_VIDEO_DOCENTE" && (data.camara_activa === false || !data.stream_data)) {
@@ -1685,7 +1704,7 @@ export default function AulaVirtual({
         const nuevoScore = calcularScoreAtencion(claseNormalizada, maxProb);
         const certPct = Math.round(maxProb * 100);
 
-        // Control de micro-alertas pedagógicas automáticas (~1.8s sostenidos a 180ms/ciclo)
+        // Registro de telemetría hacia el docente (sin disparar tarjetas ni popups automáticos al estudiante)
         if (claseNormalizada === "Distraído" || nuevoScore < 45 || claseNormalizada === "Triste") {
           conteoDistraccionRef.current += 1;
           if (conteoDistraccionRef.current >= 10) {
@@ -1693,13 +1712,7 @@ export default function AulaVirtual({
               ? "Fatiga detectada por Visión IA"
               : "Distracción detectada por Visión IA";
 
-            setAlertaPedagogica({
-              titulo: "Micro-Pausa Pedagógica Sugerida",
-              mensaje: "EduGuard IA detectó una disminución en tu nivel de atención durante la sesión.",
-              sugerencia: "¿Deseas hacer una consulta rápida al Tutor IA o repasar el concepto de zapatas/vigas?"
-            });
-
-            // Emitir evento de incidente a PostgreSQL y sockets en tiempo real
+            // Emitir evento de incidente solo al backend/docente; la intervención en pantalla solo la dispara el docente
             emitirAlertaIncidente("INCIDENTE_CONDUCTA", desc, nuevoScore);
           }
         } else if (claseNormalizada === "Atento" || claseNormalizada === "Alegre") {
@@ -2314,8 +2327,8 @@ export default function AulaVirtual({
       )}
 
       {/* 1. TOP HEADER MODERNO CON SAFE AREA */}
-      <header className="min-h-[56px] pt-[env(safe-area-inset-top)] bg-white/95 backdrop-blur-xl border-b border-slate-200 px-2.5 sm:px-6 flex items-center justify-between shrink-0 z-30 shadow-xs">
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+      <header className="min-h-[56px] pt-[env(safe-area-inset-top)] bg-white/95 backdrop-blur-xl border-b border-slate-200 px-2.5 sm:px-6 flex items-center justify-between gap-2 shrink-0 z-30 shadow-xs">
+        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 overflow-hidden">
           <button
             onClick={onSalir}
             className="flex items-center gap-1 sm:gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 px-2 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 transition-all cursor-pointer border border-slate-200 shadow-xs shrink-0"
@@ -2328,14 +2341,15 @@ export default function AulaVirtual({
 
           <div className="h-5 w-px bg-slate-200 hidden sm:block shrink-0" />
 
-          {/* Nombre dinámico de la sesión en PostgreSQL y badge EN VIVO */}
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-            <h1 className="text-xs sm:text-sm font-extrabold text-slate-900 tracking-tight truncate">
-              <span className="truncate max-w-[140px] xs:max-w-[180px] sm:max-w-md inline-block">
-                {clase?.nombre || clase?.titulo || "Modelado BIM"}
-              </span>
+          {/* Nombre dinámico de la sesión con truncate limpio para no chocar con badges en móvil */}
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden">
+            <h1
+              className="text-xs sm:text-sm font-extrabold text-slate-900 tracking-tight truncate min-w-0"
+              title={clase?.nombre || clase?.titulo || "Modelado BIM"}
+            >
+              {clase?.nombre || clase?.titulo || "Modelado BIM"}
             </h1>
-            <span className="hidden md:inline-flex badge-pill bg-rose-50 text-rose-700 border border-rose-200 text-[9px] sm:text-[10px] font-bold shrink-0">
+            <span className="hidden md:inline-flex badge-pill bg-rose-50 text-rose-700 border border-rose-200 text-[9px] sm:text-[10px] font-bold shrink-0 whitespace-nowrap">
               <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
               <span className="hidden sm:inline">● EN VIVO </span>DENTRO DEL AULA
             </span>
@@ -2343,7 +2357,7 @@ export default function AulaVirtual({
         </div>
 
         {/* Estado, Modos de Visualización y Selector de Tema */}
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
           
           {/* Selector de Tema de Fondo */}
           <div className="relative hidden md:block">
@@ -2430,6 +2444,109 @@ export default function AulaVirtual({
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         <div className="flex-1 p-2 sm:p-4 flex flex-col gap-3 min-h-0 overflow-y-auto lg:overflow-hidden">
           
+          {/* BANNER COMPACTO DESCARTABLE DE INTERVENCIÓN DOCENTE (SOLO POR EVENTO EXPLÍCITO DEL DOCENTE, NUNCA FLOTANTE SOBRE EL CHAT) */}
+          {rol === "estudiante" && intervencionPedagogica && mostrarModalIntervencion && (
+            <div className="shrink-0 w-full rounded-2xl bg-amber-50 border border-amber-300 px-3.5 py-3 shadow-sm flex flex-col gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-800 border border-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+                    <Sparkles size={16} />
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h4 className="text-xs sm:text-sm font-black text-slate-900">
+                        {intervencionPedagogica.titulo || "Micro-Pausa Pedagógica Sugerida"}
+                      </h4>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-200/70 text-amber-900">
+                        {intervencionPedagogica.docente_nombre || nombreDocente}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700 leading-snug">
+                      {intervencionPedagogica.mensaje || "Tu docente sugiere tomar una breve micro-pausa pedagógica para retomar el enfoque en la clase."}
+                    </p>
+                    {intervencionPedagogica.sugerencia && (
+                      <p className="text-[11px] text-amber-900/90 font-medium italic">
+                        {intervencionPedagogica.sugerencia}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCompletarIntervencion("volver_a_enfocarme")}
+                  className="p-1 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-amber-100 transition-colors cursor-pointer shrink-0"
+                  title="Cerrar aviso"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              {intervencionPedagogica.motivo === "fatiga" && (
+                <div className="px-3 py-2 rounded-xl bg-white/80 border border-emerald-200 flex items-center justify-between gap-3 text-[11px]">
+                  <span className="font-semibold text-emerald-800 flex items-center gap-1.5">
+                    <Eye size={14} className="shrink-0" />
+                    Descanso visual 20-20-20: relaja la vista lejos de la pantalla
+                  </span>
+                  <span className="font-mono font-bold text-emerald-700 shrink-0">
+                    {tiempoDescansoVisual > 0 ? `${tiempoDescansoVisual}s` : "Listo"}
+                  </span>
+                </div>
+              )}
+
+              {intervencionPedagogica.pregunta_rapida && (
+                <div className="p-2.5 rounded-xl bg-white border border-indigo-200 space-y-2 text-xs">
+                  <p className="font-bold text-slate-900 text-[11px] sm:text-xs flex items-center gap-1.5">
+                    <HelpCircle size={14} className="text-indigo-600 shrink-0" />
+                    <span>{intervencionPedagogica.pregunta_rapida.enunciado}</span>
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(intervencionPedagogica.pregunta_rapida.opciones || []).map((opc, idx) => {
+                      const seleccionada = opcionPreguntaSeleccionada === idx;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => setOpcionPreguntaSeleccionada(idx)}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer ${
+                            seleccionada
+                              ? "bg-emerald-600 text-white border-emerald-600"
+                              : "bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-400"
+                          }`}
+                        >
+                          {opc}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleCompletarIntervencion("consultar_tutor_ia");
+                    if (typeof window !== "undefined" && window.innerWidth < 768) {
+                      abrirPestanaMovil("ia");
+                    } else {
+                      setPanelLateral("chat-gemini");
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer transition-all shadow-xs"
+                >
+                  Consultar al Tutor IA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCompletarIntervencion("volver_a_enfocarme")}
+                  className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-[11px] font-bold cursor-pointer transition-all"
+                >
+                  Volver a enfocarme
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* MODO 1: ESCENARIO PRINCIPAL (BIM / REVIT / S10 + TIRA DE CÁMARAS) */}
           {modoDiseno === "escenario" && (
             <div className="flex flex-col lg:flex-row gap-2.5 sm:gap-3 lg:flex-1 lg:min-h-0 lg:overflow-hidden">
@@ -3140,14 +3257,14 @@ export default function AulaVirtual({
                           key={st.id}
                           type="button"
                           onClick={() => cambiarEstadoManual(st.id)}
-                          className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
+                          className={`min-w-0 py-1.5 px-1 rounded-lg text-[10px] leading-tight font-bold flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 transition-all cursor-pointer border ${
                             emocionActual === st.id
                               ? "bg-slate-900 text-white border-slate-900 shadow-xs"
                               : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
                           }`}
                         >
-                          <span>{st.emoji}</span>
-                          <span className="truncate">{st.label}</span>
+                          <span className="leading-none">{st.emoji}</span>
+                          <span className="truncate w-full text-center sm:w-auto">{st.label}</span>
                         </button>
                       ))}
                     </div>
@@ -3209,7 +3326,7 @@ export default function AulaVirtual({
                   </div>
 
                   {/* CONTENIDO DE PESTAÑAS EN MÓVIL (< md) */}
-                  <div className="w-full">
+                  <div className="w-full pb-[env(safe-area-inset-bottom)]">
                     {pestanaMovil === "chat" && (
                       <div className="w-full h-[430px] rounded-2xl bg-white border border-slate-200 overflow-hidden shadow-xs flex flex-col">
                         <ChatEnVivo
@@ -3621,8 +3738,8 @@ export default function AulaVirtual({
             </div>
           )}
 
-          {/* 3. BARRA FLOTANTE DE CONTROL ESTILO DOCK MODERNO (BOTTOM BAR) */}
-          <div className="h-16 bg-white/95 backdrop-blur-2xl border border-slate-200/90 rounded-2xl px-2 sm:px-6 flex items-center justify-between shrink-0 shadow-xl relative z-40">
+          {/* 3. BARRA FLOTANTE DE CONTROL ESTILO DOCK MODERNO (BOTTOM BAR CON SAFE AREA) */}
+          <div className="min-h-[60px] py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] md:py-0 md:h-16 bg-white/95 backdrop-blur-2xl border border-slate-200/90 rounded-2xl px-2 sm:px-6 flex items-center justify-between shrink-0 shadow-xl relative z-40">
             
             {/* CONTROLES MÓVILES ESENCIALES (md:hidden) - MÁXIMO 5-6 BOTONES BIEN ESPACIADOS */}
             <div className="md:hidden flex items-center justify-around w-full gap-1">
@@ -4526,167 +4643,7 @@ export default function AulaVirtual({
         />
       )}
 
-      {/* Micro-Alerta Pedagógica Flotante de Refuerzo para el Estudiante */}
-      {rol === "estudiante" && alertaPedagogica && (
-        <div className="fixed bottom-20 right-6 z-50 max-w-sm bg-white/95 backdrop-blur-md border-2 border-amber-400 rounded-3xl p-4 shadow-2xl shadow-amber-500/20 animate-in slide-in-from-bottom duration-300">
-          <div className="flex items-start gap-3">
-            <div className="w-9 h-9 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
-              <Sparkles size={18} />
-            </div>
-            <div className="space-y-1.5">
-              <h4 className="text-xs font-black text-slate-900">{alertaPedagogica.titulo}</h4>
-              <p className="text-[11px] text-slate-600 leading-snug">{alertaPedagogica.mensaje}</p>
-              <p className="text-[10px] text-amber-800 font-medium italic">{alertaPedagogica.sugerencia}</p>
-              <div className="flex items-center gap-2 pt-1.5">
-                <button
-                  onClick={() => {
-                    setPanelLateral("chat-gemini");
-                    setAlertaPedagogica(null);
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer transition-all shadow-xs"
-                >
-                  Consultar al Tutor IA
-                </button>
-                <button
-                  onClick={() => setAlertaPedagogica(null)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer transition-all"
-                >
-                  Volver a enfocarme
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal Flotante de Intervención Pedagógica en Tiempo Real (Docente -> Estudiante) */}
-      {rol === "estudiante" && intervencionPedagogica && mostrarModalIntervencion && (
-        <div className="fixed bottom-6 right-6 z-[9999] max-w-md w-full bg-slate-900/98 backdrop-blur-md border-2 border-emerald-500/60 rounded-3xl p-5 sm:p-6 shadow-2xl shadow-black/90 text-white animate-in slide-in-from-bottom-5 duration-300 pointer-events-auto">
-          <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-2xl bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center justify-center font-bold shrink-0">
-                <Sparkles size={18} />
-              </div>
-              <div>
-                <h4 className="text-sm font-extrabold text-white flex items-center gap-1.5">
-                  <span>{intervencionPedagogica.titulo || "💡 Asesor Pedagógico IA • Pausa Activa"}</span>
-                </h4>
-                <p className="text-[11px] text-emerald-400 font-medium">
-                  Acompañamiento docente en vivo • INGEEDUCA
-                </p>
-              </div>
-            </div>
-            <button
-              onClick={() => handleCompletarIntervencion("cerrado_rapido")}
-              className="p-1 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-              title="Cerrar y continuar"
-            >
-              <X size={16} />
-            </button>
-          </div>
-
-          <div className="mt-4 space-y-3.5 text-xs">
-            <p className="text-slate-200 leading-relaxed font-medium">
-              {intervencionPedagogica.mensaje || "Modelar estructuras y metrar partidas requiere alta concentración visual. Aplica la regla 20-20-20: aparta la mirada de los planos por 15 segundos."}
-            </p>
-
-            {/* CASO 1: MOTIVO FATIGA (DESCANSO VISUAL GUIADO) */}
-            {intervencionPedagogica.motivo === "fatiga" && (
-              <div className="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/40 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-emerald-300 flex items-center gap-1.5 text-xs">
-                    <Eye size={15} />
-                    Descanso Visual Guiado (Regla 20-20-20)
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-mono font-bold text-[11px]">
-                    {tiempoDescansoVisual > 0 ? `${tiempoDescansoVisual}s` : "¡Completado!"}
-                  </span>
-                </div>
-                <p className="text-slate-300 text-[11px] leading-relaxed">
-                  Aparta la vista de la pantalla y enfoca un objeto a 6 metros durante 15 segundos para aliviar la tensión ocular y muscular de planos.
-                </p>
-                <div className="w-full bg-slate-800 h-2.5 rounded-full overflow-hidden">
-                  <div
-                    className="bg-gradient-to-r from-emerald-500 to-teal-400 h-full transition-all duration-1000 shadow-xs"
-                    style={{ width: `${Math.max(0, 100 - (tiempoDescansoVisual / 15) * 100)}%` }}
-                  />
-                </div>
-                <p className="text-[10px] text-slate-400 italic">
-                  Tip de Obra: Relaja los hombros, respira profundo y parpadea un par de veces lentamente.
-                </p>
-              </div>
-            )}
-
-            {/* CASO 2: MOTIVO DISTRACCIÓN O PREGUNTA RÁPIDA (MICRO-DESAFÍO TÉCNICO INGEEDUCA) */}
-            {(intervencionPedagogica.motivo === "distraccion" || intervencionPedagogica.pregunta_rapida) && (
-              <div className="p-4 rounded-2xl bg-indigo-950/40 border border-indigo-500/40 space-y-2.5">
-                <div className="flex items-center gap-1.5 text-indigo-300 font-bold text-xs">
-                  <HelpCircle size={15} />
-                  <span>Micro-Desafío Técnico INGEEDUCA:</span>
-                </div>
-                <p className="text-slate-100 font-bold text-[12px] leading-snug">
-                  {intervencionPedagogica.pregunta_rapida?.enunciado || "¿Cuál es el recubrimiento libre mínimo para vigas y columnas peraltadas no expuestas a la intemperie?"}
-                </p>
-                <div className="space-y-1.5 pt-1">
-                  {(intervencionPedagogica.pregunta_rapida?.opciones || [
-                    "4.0 cm",
-                    "2.5 cm",
-                    "7.5 cm"
-                  ]).map((opc, idx) => {
-                    const seleccionada = opcionPreguntaSeleccionada === idx;
-                    const correcta = idx === (intervencionPedagogica.pregunta_rapida?.correcta ?? 0);
-                    return (
-                      <button
-                        key={idx}
-                        onClick={() => setOpcionPreguntaSeleccionada(idx)}
-                        className={`w-full text-left p-2.5 rounded-xl border text-[11px] transition-all cursor-pointer flex items-center justify-between ${
-                          seleccionada
-                            ? correcta
-                              ? "bg-emerald-600/35 border-emerald-400 text-emerald-200 font-bold"
-                              : "bg-indigo-600/35 border-indigo-400 text-white font-medium"
-                            : "bg-slate-800/80 hover:bg-slate-800 border-slate-700 text-slate-300 hover:border-indigo-400/50"
-                        }`}
-                      >
-                        <span>{opc}</span>
-                        {seleccionada && <CheckCircle2 size={14} className="text-emerald-400 shrink-0 ml-2" />}
-                      </button>
-                    );
-                  })}
-                </div>
-                {opcionPreguntaSeleccionada !== null && (
-                  <p className="text-[10px] text-emerald-300 font-medium pt-1">
-                    ✓ Respuesta registrada para tu récord académico con IA.
-                  </p>
-                )}
-              </div>
-            )}
-
-            {/* CASO 3: REFUERZO CONCEPTUAL (NORMATIVA E.030 Y CONSTRUCCIÓN CIVIL) */}
-            {intervencionPedagogica.motivo === "refuerzo" && !intervencionPedagogica.pregunta_rapida && (
-              <div className="p-3.5 rounded-2xl bg-amber-950/40 border border-amber-500/40 space-y-1.5">
-                <span className="font-bold text-amber-300 flex items-center gap-1.5 text-xs">
-                  <Sparkles size={14} />
-                  Resumen Normativo E.030 / E.060
-                </span>
-                <p className="text-[11px] text-slate-300 leading-snug">
-                  Diseño sismorresistente: El cortante basal V = (Z·U·C·S / R)·P considera el factor de zona Z (0.45 en Zona 4 / Costa central), factor de suelo S y amplificación sísmica C aplicable al proyecto en pantalla.
-                </p>
-              </div>
-            )}
-
-            {/* BOTÓN DE CIERRE Y CONFIRMACIÓN */}
-            <div className="pt-2">
-              <button
-                onClick={() => handleCompletarIntervencion()}
-                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/50 transition-all cursor-pointer active:scale-98"
-              >
-                <CheckCircle2 size={16} />
-                <span>Continuar con la sesión de clase</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Las intervenciones explícitas del docente se renderizan como banner limpio superior sin tapar el chat */}
 
       {/* Visor de Pantalla Completa para Celular (Zoom de Pantalla Compartida) */}
       {pantallaZoomMovil && presentadorActual.tipo === "real" && (
