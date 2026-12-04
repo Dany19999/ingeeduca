@@ -4,7 +4,7 @@ import asyncio
 import time
 import hashlib
 import httpx
-from fastapi import FastAPI, HTTPException, Depends, status, WebSocket, WebSocketDisconnect, BackgroundTasks
+from fastapi import FastAPI, HTTPException, Depends, Request, status, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.responses import StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -90,9 +90,14 @@ def _cargar_env_local():
 
 _cargar_env_local()
 
-# Inicialización de tablas/semillas en startup sin bloquear la apertura del puerto HTTP en Render
+_tarea_limpieza_presencia = None
+
+# Inicialización de tablas/semillas y watchdog de presencia (cada 8s) en startup sin bloquear HTTP en Render
 @app.on_event("startup")
 async def _startup_db_init():
+    global _tarea_limpieza_presencia
+    if _tarea_limpieza_presencia is None or _tarea_limpieza_presencia.done():
+        _tarea_limpieza_presencia = asyncio.create_task(_bucle_limpieza_presencia())
     try:
         await asyncio.to_thread(inicializar_base_datos)
     except Exception as err_init:
@@ -691,16 +696,21 @@ def descargar_reporte_csv_clase(clase_id: int, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 # GESTOR DE SALAS VIRTUALES: PRESENCIA Y PANTALLA COMPARTIDA EN TIEMPO REAL
 # --------------------------------------------------------------------------
+PRESENCIA_TIMEOUT_SEGUNDOS = 12
+LIMPIEZA_PRESENCIA_INTERVALO_SEGUNDOS = 8
+
 class SalaManager:
     def __init__(self):
         self.salas: dict[str, dict] = {}
         self.active_websockets: dict[str, set[WebSocket]] = {}
+        self._salidas_dedup: dict[tuple[str, str], float] = {}
 
     def get_or_create_sala(self, aula_id: str) -> dict:
         if aula_id not in self.salas:
             self.salas[aula_id] = {
                 "participantes": {},
                 "mensajes": [],
+                "salidas": [],
                 "pantalla": {
                     "isSharing": False,
                     "presentador": None,
@@ -714,6 +724,8 @@ class SalaManager:
             self.active_websockets[aula_id] = set()
         if "mensajes" not in self.salas[aula_id]:
             self.salas[aula_id]["mensajes"] = []
+        if "salidas" not in self.salas[aula_id]:
+            self.salas[aula_id]["salidas"] = []
         return self.salas[aula_id]
 
     def agregar_mensaje_chat(self, aula_id: str, mensaje: dict) -> dict:
@@ -746,22 +758,122 @@ class SalaManager:
         self.limpiar_inactivos(aula_id)
         return list(sala["participantes"].values())
 
-    def remover_presencia(self, aula_id: str, key: str) -> list[dict]:
+    def tocar_ping(self, aula_id: str, key: Optional[str], user_info: Optional[dict] = None) -> None:
+        """Actualiza ultimo_ping del participante conectado sin sobrescribir su telemetría viva."""
         sala = self.get_or_create_sala(aula_id)
-        if key in sala["participantes"]:
-            del sala["participantes"][key]
-        return list(sala["participantes"].values())
+        if key and key in sala["participantes"]:
+            sala["participantes"][key]["ultimo_ping"] = time.time()
+            return
+        if user_info:
+            k_info = str(user_info.get("id") or user_info.get("correo") or user_info.get("email") or user_info.get("nombre") or "")
+            if k_info and k_info in sala["participantes"]:
+                sala["participantes"][k_info]["ultimo_ping"] = time.time()
+            elif k_info:
+                self.registrar_presencia(aula_id, user_info)
 
-    def limpiar_inactivos(self, aula_id: str, timeout_seconds: int = 15) -> list[dict]:
+    def remover_participante(
+        self,
+        aula_id: str,
+        key: str = "",
+        estudiante_id: str = "",
+        estudiante_nombre: str = ""
+    ) -> tuple[Optional[dict], list[dict]]:
+        """Elimina inmediatamente a un participante por key, estudiante_id, correo o nombre."""
+        sala = self.get_or_create_sala(aula_id)
+        participantes = sala["participantes"]
+        key_s = str(key or "").strip()
+        eid_s = str(estudiante_id or "").strip()
+        enom_l = str(estudiante_nombre or "").strip().lower()
+
+        claves_match = []
+        info_removido = None
+
+        if key_s and key_s in participantes:
+            claves_match.append(key_s)
+
+        for k, p in list(participantes.items()):
+            if k in claves_match:
+                continue
+            p_id = str(p.get("id") or "").strip()
+            p_nom = str(p.get("nombre") or "").strip().lower()
+            p_mail = str(p.get("correo") or p.get("email") or "").strip().lower()
+            if (
+                (eid_s and (k == eid_s or p_id == eid_s or p_mail == eid_s.lower()))
+                or (key_s and (p_id == key_s or p_mail == key_s.lower() or p_nom == key_s.lower()))
+                or (enom_l and p_nom == enom_l)
+            ):
+                claves_match.append(k)
+
+        for k in claves_match:
+            dato = participantes.pop(k, None)
+            if dato and info_removido is None:
+                info_removido = dato
+
+        return info_removido, list(participantes.values())
+
+    def remover_presencia(self, aula_id: str, key: str) -> list[dict]:
+        _, restantes = self.remover_participante(aula_id, key=key)
+        return restantes
+
+    def extraer_inactivos(self, aula_id: str, timeout_seconds: int = PRESENCIA_TIMEOUT_SEGUNDOS) -> tuple[list[dict], list[dict]]:
+        """Purga participantes cuyo último ping/telemetría supere timeout_seconds y devuelve (purgados, restantes)."""
         sala = self.get_or_create_sala(aula_id)
         ahora = time.time()
         claves_a_borrar = [
-            k for k, p in sala["participantes"].items()
-            if ahora - p.get("ultimo_ping", ahora) > timeout_seconds
+            k for k, p in list(sala["participantes"].items())
+            if ahora - float(p.get("ultimo_ping", ahora)) > timeout_seconds
         ]
+        purgados = []
         for k in claves_a_borrar:
-            del sala["participantes"][k]
-        return list(sala["participantes"].values())
+            dato = sala["participantes"].pop(k, None)
+            if dato is not None:
+                purgados.append(dato)
+        return purgados, list(sala["participantes"].values())
+
+    def limpiar_inactivos(self, aula_id: str, timeout_seconds: int = PRESENCIA_TIMEOUT_SEGUNDOS) -> list[dict]:
+        _, restantes = self.extraer_inactivos(aula_id, timeout_seconds=timeout_seconds)
+        return restantes
+
+    def registrar_salida_reciente(self, aula_id: str, evento: dict) -> bool:
+        """Registra evento ESTUDIANTE_SALIO (TTL 120s) con deduplicación corta (3s) para evitar ecos WS+Beacon."""
+        sala = self.get_or_create_sala(aula_id)
+        ahora = time.time()
+        est_id = str(evento.get("estudiante_id") or "").strip().lower()
+        est_nom = str(evento.get("estudiante_nombre") or "").strip().lower()
+        dedup_key = (str(aula_id).strip().lower(), est_id or est_nom)
+
+        # Limpiar dedup viejos
+        if len(self._salidas_dedup) > 300:
+            for k in [k for k, ts in self._salidas_dedup.items() if ahora - ts > 30]:
+                self._salidas_dedup.pop(k, None)
+
+        ultimo_ts = self._salidas_dedup.get(dedup_key, 0.0)
+        if dedup_key[1] and (ahora - ultimo_ts) < 3.0:
+            return False
+        if dedup_key[1]:
+            self._salidas_dedup[dedup_key] = ahora
+
+        evento_guardado = {**evento, "_ts": ahora}
+        sala["salidas"].append(evento_guardado)
+        sala["salidas"] = [
+            x for x in sala["salidas"]
+            if (ahora - float(x.get("_ts", ahora))) <= 120.0
+        ][-30:]
+        return True
+
+    def obtener_salidas_recientes(self, aula_id: str) -> list[dict]:
+        """Retorna eventos ESTUDIANTE_SALIO recientes (últimos 120s) para sincronización web y móvil."""
+        ahora = time.time()
+        lista = []
+        vistos = set()
+        for aid, s in list(self.salas.items()):
+            for ev in s.get("salidas", []):
+                if (ahora - float(ev.get("_ts", 0))) <= 120.0:
+                    clave = (ev.get("room_id"), ev.get("estudiante_id"), ev.get("timestamp"))
+                    if clave not in vistos:
+                        vistos.add(clave)
+                        lista.append({k: v for k, v in ev.items() if k != "_ts"})
+        return lista
 
     def actualizar_pantalla(self, aula_id: str, pantalla_data: dict) -> dict:
         sala = self.get_or_create_sala(aula_id)
@@ -831,7 +943,8 @@ class SalaManager:
             "participantes": list(sala["participantes"].values()),
             "pantalla": pantalla_activa,
             "mensajes": sala.get("mensajes", []),
-            "intervenciones": self.obtener_intervenciones_recientes(aula_id)
+            "intervenciones": self.obtener_intervenciones_recientes(aula_id),
+            "salidas": self.obtener_salidas_recientes(aula_id)
         }
 
     async def broadcast(self, aula_id: str, message: dict, exclude: Optional[WebSocket] = None):
@@ -849,6 +962,114 @@ class SalaManager:
             self.active_websockets[aula_id].discard(ws)
 
 sala_manager = SalaManager()
+
+
+async def notificar_salida_participante(
+    room_id: str,
+    info_saliente: Optional[dict] = None,
+    estudiante_id: str = "",
+    estudiante_nombre: str = "",
+    key_fallback: str = ""
+) -> tuple[dict, list[dict]]:
+    """Notifica de inmediato por WebSocket (sala + alertas móvil) la salida de un participante
+    con el evento ESTUDIANTE_SALIO, presencia_actualizada y limpieza de cámara."""
+    rid = str(room_id).strip()
+    info = info_saliente or {}
+    rol_saliente = str(info.get("rol") or "estudiante").lower()
+    est_id = str(info.get("id") or estudiante_id or key_fallback or "").strip()
+    est_nombre = str(info.get("nombre") or estudiante_nombre or "").strip() or "Estudiante"
+
+    restantes = list(sala_manager.get_or_create_sala(rid)["participantes"].values())
+
+    evento_salio = {
+        "tipo": "ESTUDIANTE_SALIO",
+        "room_id": rid,
+        "estudiante_id": est_id,
+        "estudiante_nombre": est_nombre,
+        "timestamp": ahora_utc().isoformat()
+    }
+
+    es_nuevo_evento = sala_manager.registrar_salida_reciente(rid, evento_salio)
+
+    ev_presencia = {
+        "tipo": "presencia_actualizada",
+        "room_id": rid,
+        "participantes": restantes
+    }
+
+    # Siempre emitir presencia_actualizada para mantener la UI web y móvil sincronizada al instante
+    await sala_manager.broadcast(rid, ev_presencia)
+    try:
+        await alerta_manager.broadcast(rid, ev_presencia)
+        if rid != "AULA-101":
+            await alerta_manager.broadcast("AULA-101", ev_presencia)
+    except Exception:
+        pass
+
+    if es_nuevo_evento:
+        await sala_manager.broadcast(rid, evento_salio)
+        for other_aid in list(sala_manager.active_websockets.keys()):
+            if other_aid != rid:
+                await sala_manager.broadcast(other_aid, evento_salio)
+        try:
+            await alerta_manager.broadcast(rid, evento_salio)
+            if rid != "AULA-101":
+                await alerta_manager.broadcast("AULA-101", evento_salio)
+        except Exception:
+            pass
+
+    # Limpiar cámara del participante saliente para evitar fotogramas congelados
+    ev_off = (
+        {
+            "tipo": "STREAM_VIDEO_DOCENTE",
+            "aula_id": rid,
+            "camara_activa": False,
+            "stream_data": None,
+            "frame_ts": int(time.time() * 1000)
+        }
+        if rol_saliente == "docente"
+        else {
+            "tipo": "STREAM_VIDEO_ESTUDIANTE",
+            "aula_id": rid,
+            "estudiante": est_nombre,
+            "estudiante_id": est_id or key_fallback,
+            "camara_activa": False,
+            "stream_data": None,
+            "frame_ts": int(time.time() * 1000)
+        }
+    )
+    await sala_manager.broadcast(rid, ev_off)
+    for other_aid in list(sala_manager.active_websockets.keys()):
+        if other_aid != rid:
+            await sala_manager.broadcast(other_aid, ev_off)
+    try:
+        await alerta_manager.broadcast(rid, ev_off)
+        if rid != "AULA-101":
+            await alerta_manager.broadcast("AULA-101", ev_off)
+    except Exception:
+        pass
+
+    return evento_salio, restantes
+
+
+async def _bucle_limpieza_presencia():
+    """Tarea en segundo plano cada 8 segundos que purga perfiles inactivos (>12s sin ping/telemetría)."""
+    while True:
+        try:
+            await asyncio.sleep(LIMPIEZA_PRESENCIA_INTERVALO_SEGUNDOS)
+            for rid in list(sala_manager.salas.keys()):
+                purgados, _ = sala_manager.extraer_inactivos(rid, timeout_seconds=PRESENCIA_TIMEOUT_SEGUNDOS)
+                for p in purgados:
+                    await notificar_salida_participante(
+                        rid,
+                        info_saliente=p,
+                        estudiante_id=str(p.get("id") or ""),
+                        estudiante_nombre=str(p.get("nombre") or "")
+                    )
+        except asyncio.CancelledError:
+            break
+        except Exception as err_purge:
+            print(f"[Limpieza Presencia 8s]: {err_purge}")
 
 @app.get("/api/salas/{aula_id}/estado")
 def obtener_estado_sala(aula_id: str):
@@ -988,15 +1209,65 @@ async def actualizar_estado_camara_rest(aula_id: str, payload: dict):
         pass
     return {"ok": True, "evento": evento["tipo"], "camara_activa": cam_activa}
 
+@app.post("/api/aulas/{room_id}/salir")
+async def salir_aula_inmediato(room_id: str, request: Request):
+    """Endpoint de salida inmediata (soporta navigator.sendBeacon text/plain y fetch application/json).
+    Elimina al estudiante al instante de la sala y transmite ESTUDIANTE_SALIO + presencia_actualizada."""
+    rid = str(room_id).strip()
+    datos = {}
+    try:
+        raw = await request.body()
+        if raw:
+            datos = json.loads(raw.decode("utf-8"))
+            if not isinstance(datos, dict):
+                datos = {}
+    except Exception:
+        datos = {}
+
+    est_id = str(datos.get("estudiante_id") or datos.get("user_id") or datos.get("id") or "").strip()
+    est_nom = str(datos.get("estudiante_nombre") or datos.get("estudiante") or datos.get("nombre") or "").strip()
+    ukey = str(datos.get("user_key") or est_id or est_nom).strip()
+
+    info_rem, _ = sala_manager.remover_participante(
+        rid,
+        key=ukey,
+        estudiante_id=est_id,
+        estudiante_nombre=est_nom
+    )
+
+    evento_salio, restantes = await notificar_salida_participante(
+        rid,
+        info_saliente=info_rem,
+        estudiante_id=est_id,
+        estudiante_nombre=est_nom,
+        key_fallback=ukey
+    )
+    return {
+        "ok": True,
+        "evento": evento_salio,
+        "participantes": restantes
+    }
+
+
+@app.get("/api/aulas/{room_id}/salidas-recientes")
+def obtener_salidas_recientes_aula(room_id: str):
+    """Devuelve eventos ESTUDIANTE_SALIO recientes (últimos 120s) para respaldo en app móvil."""
+    return {
+        "room_id": str(room_id).strip(),
+        "salidas": sala_manager.obtener_salidas_recientes(str(room_id).strip())
+    }
+
+
 @app.delete("/api/salas/{aula_id}/presencia/{user_key}")
 async def salir_sala(aula_id: str, user_key: str):
-    """Notifica la salida de un participante de la sala."""
-    participantes = sala_manager.remover_presencia(aula_id, user_key)
-    await sala_manager.broadcast(aula_id, {
-        "tipo": "presencia_actualizada",
-        "participantes": participantes
-    })
-    return {"ok": True, "participantes": participantes}
+    """Notifica la salida de un participante de la sala y limpia su perfil al instante."""
+    info_rem, _ = sala_manager.remover_participante(aula_id, key=user_key)
+    evento_salio, restantes = await notificar_salida_participante(
+        aula_id,
+        info_saliente=info_rem,
+        key_fallback=user_key
+    )
+    return {"ok": True, "evento": evento_salio, "participantes": restantes}
 
 @app.websocket("/ws/aula/{aula_id}")
 async def websocket_aula(websocket: WebSocket, aula_id: str):
@@ -1012,6 +1283,7 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
     })
     
     user_key = None
+    user_info_conectado = None
     try:
         while True:
             datos = await websocket.receive_json()
@@ -1019,28 +1291,36 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
             
             if tipo == "join":
                 user_info = datos.get("user", {})
+                user_info_conectado = user_info
                 user_key = str(user_info.get("id") or user_info.get("correo") or user_info.get("email") or user_info.get("nombre"))
                 sala_manager.registrar_presencia(aula_id, user_info)
                 estado = sala_manager.obtener_estado(aula_id)
                 await sala_manager.broadcast(aula_id, {
                     "tipo": "presencia_actualizada",
+                    "room_id": aula_id,
                     "participantes": estado["participantes"]
                 })
                 
             elif tipo == "ping":
-                # Heartbeat keep-alive para evitar desconexiones por inactividad en Render
+                # Heartbeat keep-alive (cada 5s desde frontend) para renovar ultimo_ping sin alterar telemetría
                 user_info = datos.get("user")
-                if user_info:
-                    sala_manager.registrar_presencia(aula_id, user_info)
+                if user_info and not user_key:
+                    user_info_conectado = user_info
+                    user_key = str(user_info.get("id") or user_info.get("correo") or user_info.get("email") or user_info.get("nombre"))
+                sala_manager.tocar_ping(aula_id, user_key, user_info or user_info_conectado)
                 await websocket.send_json({"tipo": "pong", "timestamp": time.time()})
                 
             elif tipo == "telemetria":
                 user_info = datos.get("user", {})
                 if user_info:
+                    user_info_conectado = user_info
+                    if not user_key:
+                        user_key = str(user_info.get("id") or user_info.get("correo") or user_info.get("email") or user_info.get("nombre"))
                     sala_manager.registrar_presencia(aula_id, user_info)
                     estado = sala_manager.obtener_estado(aula_id)
                     await sala_manager.broadcast(aula_id, {
                         "tipo": "presencia_actualizada",
+                        "room_id": aula_id,
                         "participantes": estado["participantes"]
                     })
                     
@@ -1200,45 +1480,24 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                     except Exception:
                         pass
 
-            elif tipo == "leave":
-                if user_key:
-                    info_saliente = sala_manager.salas.get(aula_id, {}).get("participantes", {}).get(user_key, {})
-                    rol_saliente = str(info_saliente.get("rol") or "").lower()
-                    nombre_saliente = info_saliente.get("nombre") or ""
-                    sala_manager.remover_presencia(aula_id, user_key)
-                    estado = sala_manager.obtener_estado(aula_id)
-                    await sala_manager.broadcast(aula_id, {
-                        "tipo": "presencia_actualizada",
-                        "participantes": estado["participantes"]
-                    })
-                    # Limpiar cámara del participante que salió para evitar imagen congelada
-                    ev_off = (
-                        {
-                            "tipo": "STREAM_VIDEO_DOCENTE",
-                            "aula_id": aula_id,
-                            "camara_activa": False,
-                            "stream_data": None,
-                            "frame_ts": int(time.time() * 1000)
-                        }
-                        if rol_saliente == "docente"
-                        else {
-                            "tipo": "STREAM_VIDEO_ESTUDIANTE",
-                            "aula_id": aula_id,
-                            "estudiante": nombre_saliente,
-                            "estudiante_id": info_saliente.get("id") or user_key,
-                            "camara_activa": False,
-                            "stream_data": None,
-                            "frame_ts": int(time.time() * 1000)
-                        }
-                    )
-                    await sala_manager.broadcast(aula_id, ev_off)
-                    for other_aid in list(sala_manager.active_websockets.keys()):
-                        if other_aid != aula_id:
-                            await sala_manager.broadcast(other_aid, ev_off)
-                    try:
-                        await alerta_manager.broadcast("AULA-101", ev_off)
-                    except Exception:
-                        pass
+            elif tipo in ["SALIR_SALA", "leave"]:
+                rid_salida = str(datos.get("room_id") or aula_id).strip()
+                est_id_sal = str(datos.get("estudiante_id") or (user_info_conectado or {}).get("id") or "").strip()
+                est_nom_sal = str(datos.get("estudiante_nombre") or (user_info_conectado or {}).get("nombre") or "").strip()
+                info_saliente, _ = sala_manager.remover_participante(
+                    rid_salida,
+                    key=user_key or est_id_sal,
+                    estudiante_id=est_id_sal,
+                    estudiante_nombre=est_nom_sal
+                )
+                await notificar_salida_participante(
+                    rid_salida,
+                    info_saliente=info_saliente or user_info_conectado,
+                    estudiante_id=est_id_sal,
+                    estudiante_nombre=est_nom_sal,
+                    key_fallback=user_key or est_id_sal
+                )
+                user_key = None
 
             elif tipo in ["alerta_incidente", "INCIDENTE_CONDUCTA"]:
                 # Procesar alerta con cooldown de 60s en PostgreSQL y retransmitir solo si no es duplicada
@@ -1251,50 +1510,34 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                     db_local.close()
 
             else:
-                # Retransmitir cualquier otro evento a los clientes de la sala
+                # Mantener activo el ping ante tráfico real de la sala y retransmitir
+                if user_key:
+                    sala_manager.tocar_ping(aula_id, user_key)
                 await sala_manager.broadcast(aula_id, datos)
 
     except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
         sala_manager.active_websockets[aula_id].discard(websocket)
         if user_key:
-            info_saliente = sala_manager.salas.get(aula_id, {}).get("participantes", {}).get(user_key, {})
-            rol_saliente = str(info_saliente.get("rol") or "").lower()
-            nombre_saliente = info_saliente.get("nombre") or ""
-            sala_manager.remover_presencia(aula_id, user_key)
-            estado = sala_manager.obtener_estado(aula_id)
-            await sala_manager.broadcast(aula_id, {
-                "tipo": "presencia_actualizada",
-                "participantes": estado["participantes"]
-            })
-            ev_off = (
-                {
-                    "tipo": "STREAM_VIDEO_DOCENTE",
-                    "aula_id": aula_id,
-                    "camara_activa": False,
-                    "stream_data": None,
-                    "frame_ts": int(time.time() * 1000)
-                }
-                if rol_saliente == "docente"
-                else {
-                    "tipo": "STREAM_VIDEO_ESTUDIANTE",
-                    "aula_id": aula_id,
-                    "estudiante": nombre_saliente,
-                    "estudiante_id": info_saliente.get("id") or user_key,
-                    "camara_activa": False,
-                    "stream_data": None,
-                    "frame_ts": int(time.time() * 1000)
-                }
+            est_id_dc = str((user_info_conectado or {}).get("id") or "").strip()
+            est_nom_dc = str((user_info_conectado or {}).get("nombre") or "").strip()
+            info_saliente, _ = sala_manager.remover_participante(
+                aula_id,
+                key=user_key,
+                estudiante_id=est_id_dc,
+                estudiante_nombre=est_nom_dc
             )
-            await sala_manager.broadcast(aula_id, ev_off)
-            for other_aid in list(sala_manager.active_websockets.keys()):
-                if other_aid != aula_id:
-                    await sala_manager.broadcast(other_aid, ev_off)
-            try:
-                await alerta_manager.broadcast("AULA-101", ev_off)
-            except Exception:
-                pass
-    except Exception:
-        sala_manager.active_websockets[aula_id].discard(websocket)
+            if info_saliente is not None or user_info_conectado is not None:
+                await notificar_salida_participante(
+                    aula_id,
+                    info_saliente=info_saliente or user_info_conectado,
+                    estudiante_id=est_id_dc,
+                    estudiante_nombre=est_nom_dc,
+                    key_fallback=user_key
+                )
 
 # --------------------------------------------------------------------------
 # GESTOR DE WEBSOCKETS PARA EMISIÓN Y DISTRIBUCIÓN DE ALERTAS (WEB & MÓVIL)

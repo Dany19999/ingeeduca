@@ -261,6 +261,7 @@ export default function AulaVirtual({
   const ultimoEnvioWsTelemetriaRef = useRef(0);
   const ultimaEmocionWsRef = useRef("");
   const ultimoIncidenteEmitidoRef = useRef({});
+  const salidaEmitidaRef = useRef(0);
 
   // Estado del flujo de cámara real
   const [streamLocal, setStreamLocal] = useState(null);
@@ -1117,9 +1118,15 @@ export default function AulaVirtual({
         }
         pingIntervalAula = setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
-            try { ws.send(JSON.stringify({ tipo: "ping" })); } catch {}
+            try {
+              ws.send(JSON.stringify({
+                tipo: "ping",
+                room_id: aulaId,
+                user: datosUsuario
+              }));
+            } catch {}
           }
-        }, 25000);
+        }, 5000);
       };
 
       ws.onmessage = (event) => {
@@ -1156,6 +1163,52 @@ export default function AulaVirtual({
           } else if (mensaje.tipo === "presencia_actualizada") {
             if (mensaje.participantes) {
               setParticipantesEnSala(mensaje.participantes);
+            }
+          } else if (mensaje.tipo === "ESTUDIANTE_SALIO") {
+            const estIdSalio = mensaje.estudiante_id != null ? String(mensaje.estudiante_id).trim() : "";
+            const estNomSalio = String(mensaje.estudiante_nombre || "").trim();
+            const estNomLower = estNomSalio.toLowerCase();
+            setParticipantesEnSala((prev) =>
+              prev.filter((p) => {
+                const pid = p?.id != null ? String(p.id).trim() : "";
+                const pnom = String(p?.nombre || "").trim().toLowerCase();
+                if (estIdSalio && pid && pid === estIdSalio) return false;
+                if (estNomLower && pnom && pnom === estNomLower) return false;
+                return true;
+              })
+            );
+            // Limpiar cualquier stream o fotograma del estudiante saliente para evitar perfiles fantasma
+            const clavesLimpiar = [estIdSalio, estNomSalio].filter(Boolean);
+            clavesLimpiar.forEach((cl) => {
+              delete ultimoTsEstudiantesRef.current[cl];
+              delete estudianteFramesActivosRef.current[cl];
+            });
+            setRemoteEstudiantesStreams((prev) => {
+              let cambio = false;
+              const next = { ...prev };
+              for (const [k, item] of Object.entries(prev)) {
+                const mId = item?.userId != null ? String(item.userId).trim() : "";
+                const mNom = String(item?.nombre || "").trim().toLowerCase();
+                if ((estIdSalio && (k === estIdSalio || mId === estIdSalio)) || (estNomLower && mNom === estNomLower)) {
+                  delete next[k];
+                  cambio = true;
+                }
+              }
+              return cambio ? next : prev;
+            });
+            setCamarasEstudiantesActivas((prev) => {
+              const next = { ...prev };
+              clavesLimpiar.forEach((cl) => { next[cl] = false; });
+              return next;
+            });
+            setStreamVideoEstudiantes((prev) => {
+              const next = { ...prev };
+              clavesLimpiar.forEach((cl) => { delete next[cl]; });
+              return next;
+            });
+            const miNomLower = String(usuario?.nombre || "").trim().toLowerCase();
+            if (estNomSalio && estNomLower !== miNomLower) {
+              mostrarNotificacionShare(`${estNomSalio} salió de la sala.`);
             }
           } else if (mensaje.tipo === "pantalla_actualizada") {
             const p = mensaje.pantalla;
@@ -1388,39 +1441,150 @@ export default function AulaVirtual({
         clearInterval(frameIntervalRef.current);
         frameIntervalRef.current = null;
       }
-      const userKey = usuario?.id || usuario?.email || usuario?.correo || usuario?.nombre;
+      const roomId = aulaId || "AULA-101";
+      const userId =
+        usuario?.id != null
+          ? String(usuario.id)
+          : String(usuario?.email || usuario?.correo || usuario?.nombre || "");
+      const userName = usuario?.nombre || (rol === "docente" ? "Docente" : "Estudiante");
+      const ahoraSal = Date.now();
+      const yaEmitida = ahoraSal - salidaEmitidaRef.current < 1500;
+      if (!yaEmitida) {
+        salidaEmitidaRef.current = ahoraSal;
+      }
       if (ws) {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (!yaEmitida && ws.readyState === WebSocket.OPEN) {
           try {
             if (rol === "estudiante") {
               ws.send(JSON.stringify({
                 tipo: "STREAM_VIDEO_ESTUDIANTE",
-                aula_id: aulaId,
-                estudiante: usuario?.nombre || "Estudiante",
-                estudiante_id: usuario?.id || "estudiante",
+                aula_id: roomId,
+                estudiante: userName,
+                estudiante_id: userId || "estudiante",
                 camara_activa: false,
                 stream_data: null
               }));
             } else if (rol === "docente") {
               ws.send(JSON.stringify({
                 tipo: "STREAM_VIDEO_DOCENTE",
-                aula_id: aulaId,
+                aula_id: roomId,
                 camara_activa: false,
                 stream_data: null
               }));
             }
-            ws.send(JSON.stringify({ tipo: "leave" }));
+            ws.send(JSON.stringify({
+              tipo: "SALIR_SALA",
+              room_id: roomId,
+              estudiante_id: userId,
+              estudiante_nombre: userName
+            }));
           } catch {}
         }
-        ws.close();
+        try { ws.close(); } catch {}
       }
-      if (userKey) {
-        fetch(`${API_URL}/api/salas/${aulaId}/presencia/${userKey}`, {
-          method: "DELETE"
-        }).catch(() => {});
+      if (!yaEmitida && (userId || userName)) {
+        const salirUrl = `${API_URL}/api/aulas/${encodeURIComponent(roomId)}/salir`;
+        const salirPayload = JSON.stringify({
+          estudiante_id: userId,
+          estudiante_nombre: userName
+        });
+        let beaconOk = false;
+        if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+          try {
+            beaconOk = navigator.sendBeacon(salirUrl, salirPayload);
+          } catch {
+            beaconOk = false;
+          }
+        }
+        if (!beaconOk) {
+          fetch(salirUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: salirPayload,
+            keepalive: true
+          }).catch(() => {});
+        }
       }
     };
   }, [aulaId, usuario, rol, clase]);
+
+  // Limpieza garantizada al cerrar pestaña/navegador móvil (iOS Safari / Android Chrome: pagehide + beforeunload)
+  useEffect(() => {
+    salidaEmitidaRef.current = 0;
+    const roomId = aulaId || "AULA-101";
+    const userId =
+      usuario?.id != null
+        ? String(usuario.id)
+        : String(usuario?.email || usuario?.correo || usuario?.nombre || "");
+    const userName = usuario?.nombre || (rol === "docente" ? "Docente" : "Estudiante");
+
+    const notificarSalidaNavegador = () => {
+      const ahoraSal = Date.now();
+      if (ahoraSal - salidaEmitidaRef.current < 1500) return;
+      salidaEmitidaRef.current = ahoraSal;
+
+      try {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          if (rol === "estudiante") {
+            wsRef.current.send(JSON.stringify({
+              tipo: "STREAM_VIDEO_ESTUDIANTE",
+              aula_id: roomId,
+              estudiante: userName,
+              estudiante_id: userId || "estudiante",
+              camara_activa: false,
+              stream_data: null
+            }));
+          } else if (rol === "docente") {
+            wsRef.current.send(JSON.stringify({
+              tipo: "STREAM_VIDEO_DOCENTE",
+              aula_id: roomId,
+              camara_activa: false,
+              stream_data: null
+            }));
+          }
+          wsRef.current.send(JSON.stringify({
+            tipo: "SALIR_SALA",
+            room_id: roomId,
+            estudiante_id: userId,
+            estudiante_nombre: userName
+          }));
+        }
+      } catch {}
+
+      try {
+        const salirUrl = `${API_URL}/api/aulas/${encodeURIComponent(roomId)}/salir`;
+        const salirPayload = JSON.stringify({
+          estudiante_id: userId,
+          estudiante_nombre: userName
+        });
+        let beaconOk = false;
+        if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+          beaconOk = navigator.sendBeacon(salirUrl, salirPayload);
+        }
+        if (!beaconOk) {
+          fetch(salirUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: salirPayload,
+            keepalive: true
+          }).catch(() => {});
+        }
+      } catch {}
+
+      try {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.close();
+        }
+      } catch {}
+    };
+
+    window.addEventListener("pagehide", notificarSalidaNavegador);
+    window.addEventListener("beforeunload", notificarSalidaNavegador);
+    return () => {
+      window.removeEventListener("pagehide", notificarSalidaNavegador);
+      window.removeEventListener("beforeunload", notificarSalidaNavegador);
+    };
+  }, [aulaId, usuario, rol]);
 
   // 1. Transmisión del Docente al Estudiante (STREAM_VIDEO_DOCENTE a 12-15 FPS, calidad 0.5 JPEG)
   useEffect(() => {
@@ -2688,23 +2852,69 @@ export default function AulaVirtual({
       webrtcRef.current = null;
       voiceFallbackRef.current = null;
 
+      const roomId = aulaId || "AULA-101";
+      const userId =
+        usuario?.id != null
+          ? String(usuario.id)
+          : String(usuario?.email || usuario?.correo || usuario?.nombre || "");
+      const userName = usuario?.nombre || (rol === "docente" ? "Docente" : "Estudiante");
+      salidaEmitidaRef.current = Date.now();
+
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
-          wsRef.current.send(JSON.stringify({ tipo: "leave" }));
-          wsRef.current.close();
+          if (rol === "estudiante") {
+            wsRef.current.send(JSON.stringify({
+              tipo: "STREAM_VIDEO_ESTUDIANTE",
+              aula_id: roomId,
+              estudiante: userName,
+              estudiante_id: userId || "estudiante",
+              camara_activa: false,
+              stream_data: null
+            }));
+          } else if (rol === "docente") {
+            wsRef.current.send(JSON.stringify({
+              tipo: "STREAM_VIDEO_DOCENTE",
+              aula_id: roomId,
+              camara_activa: false,
+              stream_data: null
+            }));
+          }
+          wsRef.current.send(JSON.stringify({
+            tipo: "SALIR_SALA",
+            room_id: roomId,
+            estudiante_id: userId,
+            estudiante_nombre: userName
+          }));
         } catch {}
+      }
+
+      const salirUrl = `${API_URL}/api/aulas/${encodeURIComponent(roomId)}/salir`;
+      const salirPayload = JSON.stringify({
+        estudiante_id: userId,
+        estudiante_nombre: userName
+      });
+      let beaconOk = false;
+      if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+        try {
+          beaconOk = navigator.sendBeacon(salirUrl, salirPayload);
+        } catch {
+          beaconOk = false;
+        }
+      }
+      if (!beaconOk) {
+        fetch(salirUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: salirPayload,
+          keepalive: true
+        }).catch(() => {});
+      }
+
+      if (wsRef.current) {
+        try { wsRef.current.close(); } catch {}
       }
       if (wsAlertasEstudianteRef.current) {
         try { wsAlertasEstudianteRef.current.close(); } catch {}
-      }
-
-      const userKey = usuario?.id || usuario?.email || usuario?.correo || usuario?.nombre;
-      if (userKey) {
-        // Fire-and-forget con keepalive para nunca trabar el botón Salir en celular
-        fetch(`${API_URL}/api/salas/${aulaId}/presencia/${encodeURIComponent(String(userKey))}`, {
-          method: "DELETE",
-          keepalive: true
-        }).catch(() => {});
       }
     } catch {
       // ignore
