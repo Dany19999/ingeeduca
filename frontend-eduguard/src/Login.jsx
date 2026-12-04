@@ -67,11 +67,14 @@ export default function Login({ onLoginSuccess }) {
 
     precalentar();
 
-    // Precarga silenciosa de dashboards para entrada instantánea tras autenticar
+    // Precarga silenciosa solo en escritorio o tras confirmar servidor listo (en celular no compite con el login)
+    const esMovil = typeof window !== "undefined" && window.innerWidth < 768;
     const prefetchTimer = setTimeout(() => {
-      import("./pages/DashboardDocente.jsx").catch(() => {});
-      import("./pages/DashboardEstudiante.jsx").catch(() => {});
-    }, 350);
+      if (!esMovil) {
+        import("./pages/DashboardDocente.jsx").catch(() => {});
+        import("./pages/DashboardEstudiante.jsx").catch(() => {});
+      }
+    }, 1200);
 
     return () => {
       activo = false;
@@ -249,15 +252,18 @@ export default function Login({ onLoginSuccess }) {
       {/* Contenedor Principal Split Executive */}
       <div className="relative z-10 w-full max-w-5xl bg-white border border-slate-200/90 rounded-3xl shadow-xl shadow-slate-200/70 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
         
-        {/* Columna Izquierda: Showcase Visual & Tecnológico de INGEDUCA */}
-        <div className="lg:col-span-6 relative p-8 sm:p-10 flex flex-col justify-between overflow-hidden bg-gradient-to-br from-slate-900 via-slate-850 to-indigo-950 text-white border-b lg:border-b-0 lg:border-r border-slate-200/80">
+        {/* Columna Izquierda: Showcase Visual & Tecnológico (solo escritorio >= lg para no descargar 832KB en celular) */}
+        <div className="hidden lg:flex lg:col-span-6 relative p-8 sm:p-10 flex-col justify-between overflow-hidden bg-gradient-to-br from-slate-900 via-slate-850 to-indigo-950 text-white border-r border-slate-200/80">
           {/* Imagen de fondo con gradiente elegante */}
           <div className="absolute inset-0 z-0">
-            <img
-              src={heroImg}
-              alt="INGEDUCA Construcción y BIM"
-              className="w-full h-full object-cover opacity-25 filter brightness-100 contrast-110 scale-105"
-            />
+            {typeof window !== "undefined" && window.innerWidth >= 1024 && (
+              <img
+                src={heroImg}
+                alt="INGEDUCA Construcción y BIM"
+                loading="lazy"
+                className="w-full h-full object-cover opacity-25 filter brightness-100 contrast-110 scale-105"
+              />
+            )}
             <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-900/85 to-transparent" />
           </div>
 
@@ -317,8 +323,18 @@ export default function Login({ onLoginSuccess }) {
         </div>
 
         {/* Columna Derecha: Formulario de Autenticación / Registro */}
-        <div className="lg:col-span-6 p-8 sm:p-10 flex flex-col justify-between bg-white text-slate-800">
+        <div className="lg:col-span-6 p-5 sm:p-8 lg:p-10 flex flex-col justify-between bg-white text-slate-800">
           <div>
+            {/* Encabezado compacto de marca en móvil (< lg) */}
+            <div className="flex lg:hidden items-center gap-2.5 mb-4 pb-3 border-b border-slate-100">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-600 text-white flex items-center justify-center shadow-sm shrink-0">
+                <GraduationCap size={18} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-black text-slate-900 leading-tight truncate">INGEDUCA • Campus Virtual</div>
+                <div className="text-[11px] text-slate-500 truncate">Ingeniería Civil, BIM & Normativa RNE</div>
+              </div>
+            </div>
             {/* Selector de Modo: Login vs Registro */}
             <div className="flex items-center justify-between mb-4">
               <span className={`text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 ${
@@ -483,10 +499,14 @@ export default function Login({ onLoginSuccess }) {
                   <Mail size={16} className="text-slate-400 mr-2.5 shrink-0" />
                   <input
                     type="email"
+                    inputMode="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="email"
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    className="w-full bg-transparent text-xs text-slate-900 placeholder-slate-400 outline-none font-medium"
+                    className="w-full bg-transparent text-sm sm:text-xs text-slate-900 placeholder-slate-400 outline-none font-medium"
                     placeholder="usuario@ingeeduca.edu.pe"
                   />
                 </div>

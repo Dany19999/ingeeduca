@@ -1859,10 +1859,16 @@ export default function AulaVirtual({
       }
     };
 
-    cargarModeloDefensivo();
+    // En celulares diferir 2.2s la descarga del modelo MediaPipe (3.8MB) para que la sala y el video abran al instante
+    const esMovil = typeof window !== "undefined" && window.innerWidth < 768;
+    const delayInicio = esMovil ? 2200 : 250;
+    const timerCargaIa = setTimeout(() => {
+      if (montado) cargarModeloDefensivo();
+    }, delayInicio);
 
     return () => {
       montado = false;
+      clearTimeout(timerCargaIa);
       if (modeloIaRef.current) {
         try {
           if (typeof modeloIaRef.current.dispose === "function") {
@@ -2552,30 +2558,68 @@ export default function AulaVirtual({
   };
 
   // Manejar salida limpia de la sala
-  const handleAbandonarSala = async () => {
+  const handleAbandonarSala = () => {
+    // Salida INSTANTÁNEA (sin bloquear esperando red/DELETE en celular)
     try {
       if (frameIntervalRef.current) {
         clearInterval(frameIntervalRef.current);
         frameIntervalRef.current = null;
       }
+      if (timerStreamDocenteRef.current) {
+        clearInterval(timerStreamDocenteRef.current);
+        timerStreamDocenteRef.current = null;
+      }
+      if (timerStreamEstudianteRef.current) {
+        clearInterval(timerStreamEstudianteRef.current);
+        timerStreamEstudianteRef.current = null;
+      }
       if (streamPantallaRef.current) {
-        streamPantallaRef.current.getTracks().forEach((t) => t.stop());
+        streamPantallaRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
         streamPantallaRef.current = null;
       }
-      const userKey = usuario?.id || usuario?.email || usuario?.correo || usuario?.nombre;
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ tipo: "leave" }));
-        wsRef.current.close();
-      }
-      if (userKey) {
-        await fetch(`${API_URL}/api/salas/${aulaId}/presencia/${userKey}`, {
-          method: "DELETE"
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
         });
+        streamRef.current = null;
+      }
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+        audioStreamRef.current = null;
+      }
+      try { webrtcRef.current?.destroy?.(); } catch {}
+      try { voiceFallbackRef.current?.destroy?.(); } catch {}
+      webrtcRef.current = null;
+      voiceFallbackRef.current = null;
+
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ tipo: "leave" }));
+          wsRef.current.close();
+        } catch {}
+      }
+      if (wsAlertasEstudianteRef.current) {
+        try { wsAlertasEstudianteRef.current.close(); } catch {}
+      }
+
+      const userKey = usuario?.id || usuario?.email || usuario?.correo || usuario?.nombre;
+      if (userKey) {
+        // Fire-and-forget con keepalive para nunca trabar el botón Salir en celular
+        fetch(`${API_URL}/api/salas/${aulaId}/presencia/${encodeURIComponent(String(userKey))}`, {
+          method: "DELETE",
+          keepalive: true
+        }).catch(() => {});
       }
     } catch {
       // ignore
     }
-    onSalir();
+    if (typeof onSalir === "function") {
+      onSalir();
+    }
   };
 
   // Clases CSS dinámicas según el tema de fondo elegido (Luminoso, elegante y ejecutivo)
@@ -2593,7 +2637,7 @@ export default function AulaVirtual({
 
   return (
     <div
-      className={`flex flex-col h-screen w-full ${getFondoStyles()} font-sans overflow-hidden select-none relative transition-colors duration-500`}
+      className={`flex flex-col h-screen supports-[height:100dvh]:h-[100dvh] w-full ${getFondoStyles()} font-sans overflow-hidden select-none relative transition-colors duration-500`}
     >
       {/* Luces ambientales sutiles de fondo para profundidad visual ejecutiva */}
       <div className="absolute top-0 left-1/4 w-96 h-96 bg-indigo-500/5 rounded-full blur-3xl pointer-events-none" />
@@ -2627,8 +2671,9 @@ export default function AulaVirtual({
       <header className="min-h-[56px] pt-[env(safe-area-inset-top)] bg-white/95 backdrop-blur-xl border-b border-slate-200 px-2.5 sm:px-6 flex items-center justify-between gap-2 shrink-0 z-30 shadow-xs">
         <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 overflow-hidden">
           <button
-            onClick={onSalir}
-            className="flex items-center gap-1 sm:gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 px-2 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 transition-all cursor-pointer border border-slate-200 shadow-xs shrink-0"
+            type="button"
+            onClick={handleAbandonarSala}
+            className="flex items-center gap-1 sm:gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 transition-all cursor-pointer border border-slate-200 shadow-xs shrink-0"
             title="Salir del aula"
           >
             <ChevronLeft size={16} />
