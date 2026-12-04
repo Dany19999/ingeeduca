@@ -797,11 +797,13 @@ class SalaManager:
             "mensajes": sala.get("mensajes", [])
         }
 
-    async def broadcast(self, aula_id: str, message: dict):
+    async def broadcast(self, aula_id: str, message: dict, exclude: Optional[WebSocket] = None):
         if aula_id not in self.active_websockets:
             return
         dead = []
         for ws in list(self.active_websockets[aula_id]):
+            if exclude is not None and ws is exclude:
+                continue
             try:
                 await ws.send_json(message)
             except Exception:
@@ -1097,6 +1099,13 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                 except Exception:
                     pass
 
+            elif tipo in ["webrtc_join", "webrtc_offer", "webrtc_answer", "webrtc_ice", "webrtc_leave", "STREAM_AUDIO_PCM"]:
+                # Señalización WebRTC P2P (video/audio HD 30 FPS) y relay liviano de voz de respaldo (excluyendo al emisor para evitar eco)
+                await sala_manager.broadcast(aula_id, datos, exclude=websocket)
+                for other_aid in list(sala_manager.active_websockets.keys()):
+                    if other_aid != aula_id:
+                        await sala_manager.broadcast(other_aid, datos, exclude=websocket)
+
             elif tipo in ["STREAM_VIDEO_DOCENTE", "STREAM_VIDEO_ESTUDIANTE", "pantalla_frame"]:
                 # Si es un fotograma de pantalla compartida, conservar el último frame en memoria para alumnos tardíos/móviles
                 if tipo == "pantalla_frame" and datos.get("frame"):
@@ -1120,11 +1129,11 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
                         if other_aid != aula_id:
                             sala_manager.salas[other_aid]["pantalla"] = nuevo_p
 
-                # Retransmitir streams de video y pantalla en tiempo real a todos los clientes de la sala y salas vinculadas
-                await sala_manager.broadcast(aula_id, datos)
+                # Retransmitir streams de video y pantalla en tiempo real excluyendo al propio emisor (ahorra 50% de ancho de banda)
+                await sala_manager.broadcast(aula_id, datos, exclude=websocket)
                 for other_aid in list(sala_manager.active_websockets.keys()):
                     if other_aid != aula_id:
-                        await sala_manager.broadcast(other_aid, datos)
+                        await sala_manager.broadcast(other_aid, datos, exclude=websocket)
                 # Si es apagado de cámara (paquete liviano), notificar también al canal de alertas docente
                 if tipo != "pantalla_frame" and (datos.get("camara_activa") is False or not datos.get("stream_data")):
                     try:

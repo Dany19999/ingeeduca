@@ -191,10 +191,6 @@ function ChatEnVivo({
               <h3 className="text-xs font-black text-slate-900 leading-tight truncate">
                 Chat en Vivo
               </h3>
-              <span className="flex items-center gap-1 font-mono text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.2 rounded-full font-bold shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                ONLINE
-              </span>
             </div>
             <p className="text-[10px] text-slate-500 font-mono truncate">
               {temaClase}
@@ -301,23 +297,6 @@ function ChatEnVivo({
           })
         )}
         <div ref={finMensajesRef} />
-      </div>
-
-      {/* Chips Rápidos de Conversación */}
-      <div className="px-3 py-1.5 bg-white border-t border-slate-100 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
-        <span className="text-[10px] text-slate-400 shrink-0 flex items-center gap-1 font-medium">
-          <Sparkles size={11} className="text-amber-500" />
-          Rápido:
-        </span>
-        {chipsSugeridos.map((chip, i) => (
-          <button
-            key={i}
-            onClick={() => setTextoMensaje(chip)}
-            className="px-2 py-0.5 rounded-full text-[10px] bg-slate-100 hover:bg-emerald-50 hover:text-emerald-700 text-slate-600 border border-slate-200 shrink-0 transition-colors cursor-pointer active:scale-95"
-          >
-            {chip}
-          </button>
-        ))}
       </div>
 
       {/* Input de Mensaje con safe-area para navegadores móviles */}

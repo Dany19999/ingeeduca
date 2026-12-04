@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { API_URL, getWsAulaUrl, getWsAlertasUrl } from "../config/api.js";
 import { FaceEmotionEngine } from "../utils/faceEmotionEngine.js";
+import { WebRTCAulaManager, WsVoiceFallback } from "../utils/webrtcAula.js";
 import {
   Mic,
   MicOff,
@@ -19,6 +20,7 @@ import {
   Building2,
   X,
   Volume2,
+  VolumeX,
   CheckCircle2,
   GraduationCap,
   Camera,
@@ -89,14 +91,33 @@ export default function AulaVirtual({
       ? (usuario?.nombre || "Estudiante")
       : (alumnoMuestra?.nombre || "Esperando estudiantes...");
 
-  // Controles de Hardware y Conferencia
+  // Controles de Hardware y Conferencia (Micrófono, Altavoz y Cámara)
   const [micActivo, setMicActivo] = useState(true);
+  const micActivoRef = useRef(true);
+  const [altavozActivo, setAltavozActivo] = useState(true);
+  const altavozActivoRef = useRef(true);
+  const [audioBloqueado, setAudioBloqueado] = useState(false);
   const [camaraActiva, setCamaraActiva] = useState(true);
   const [camaraDocenteActiva, setCamaraDocenteActiva] = useState(rol === "docente");
   const camaraActivaRef = useRef(true);
   const ultimoTsVideoDocenteRef = useRef(0);
+  const ultimoTsVideoEstudianteRef = useRef(0);
   const ultimoOffDocenteTsRef = useRef(0);
   const ultimoOffEstudianteTsRef = useRef({});
+  const peerIdRef = useRef(`${rol}_${usuario?.id || "u"}_${Math.random().toString(36).slice(2, 7)}`);
+  const webrtcRef = useRef(null);
+  const voiceFallbackRef = useRef(null);
+  const webrtcConectadoRef = useRef(false);
+  const [remoteDocenteStream, setRemoteDocenteStream] = useState(null);
+  const [remoteEstudianteStream, setRemoteEstudianteStream] = useState(null);
+  const [camaraEstudianteRemotaActiva, setCamaraEstudianteRemotaActiva] = useState(true);
+  const [remoteAudioStreams, setRemoteAudioStreams] = useState({});
+  const imgFallbackDocenteRef = useRef(null);
+  const imgFallbackEstudianteRef = useRef(null);
+  const docenteFrameActivoRef = useRef(false);
+  const estudianteFrameActivoRef = useRef(false);
+  const audioStreamRef = useRef(null);
+  const remoteAudioNodesRef = useRef({});
   const [pantallaCompartida, setPantallaCompartida] = useState(true);
   const [presentadorActual, setPresentadorActual] = useState({
     id: "docente-titular",
@@ -559,49 +580,72 @@ export default function AulaVirtual({
       // ignore
     }
 
-    // Audio no bloqueante en segundo plano
+    // Captura real de Micrófono (Audio HD con cancelación de eco y supresión de ruido)
     if (navigator?.mediaDevices?.getUserMedia) {
-      navigator.mediaDevices.getUserMedia({ audio: true }).then((audioStream) => {
-        const audioTrack = audioStream.getAudioTracks()[0];
-        if (audioTrack && streamRef.current) {
-          streamRef.current.addTrack(audioTrack);
+      navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
         }
-        try {
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          if (AudioCtx) {
-            const audioCtx = new AudioCtx();
-            audioContextRef.current = audioCtx;
-            const source = audioCtx.createMediaStreamSource(audioStream);
-            const analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 64;
-            source.connect(analyser);
-
-            const dataArray = new Uint8Array(analyser.frequencyBinCount);
-            const updateLevel = () => {
-              analyser.getByteFrequencyData(dataArray);
-              const avg = dataArray.reduce((acc, val) => acc + val, 0) / dataArray.length;
-              setNivelAudio(Math.min(100, Math.round((avg / 128) * 100) + 15));
-              animAudioRef.current = requestAnimationFrame(updateLevel);
-            };
-            updateLevel();
+      }).then((audioStream) => {
+        audioStreamRef.current = audioStream;
+        const audioTrack = audioStream.getAudioTracks()[0];
+        if (audioTrack) {
+          audioTrack.enabled = micActivoRef.current;
+          if (streamRef.current) {
+            // Reemplazar cualquier audio track previo
+            streamRef.current.getAudioTracks().forEach((oldT) => {
+              try { streamRef.current.removeTrack(oldT); oldT.stop(); } catch {}
+            });
+            streamRef.current.addTrack(audioTrack);
           }
-        } catch {
-          setNivelAudio(60);
+        }
+        // Sincronizar video + audio con WebRTC P2P activo
+        if (webrtcRef.current && streamRef.current) {
+          webrtcRef.current.setLocalStream(streamRef.current);
+        }
+        // Iniciar respaldo de voz WebSocket (solo envía si WebRTC P2P no conectó)
+        if (voiceFallbackRef.current) {
+          voiceFallbackRef.current.setMicEnabled(micActivoRef.current);
+          voiceFallbackRef.current.startCapture(
+            audioStream,
+            (pcmB64, sampleRate) => {
+              const ws = wsRef.current;
+              if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 90000) {
+                ws.send(JSON.stringify({
+                  tipo: "STREAM_AUDIO_PCM",
+                  aula_id: aulaId,
+                  sender_id: peerIdRef.current,
+                  sender_role: rol,
+                  sender_name: usuario?.nombre || "Participante",
+                  pcm: pcmB64,
+                  sampleRate
+                }));
+              }
+            },
+            () => webrtcConectadoRef.current
+          );
         }
       }).catch((errAudio) => {
-        console.warn("Micrófono no accesible, continuando con audio de cátedra:", errAudio);
-        setNivelAudio(60);
+        console.warn("Micrófono no accesible, continuando solo con altavoz:", errAudio);
       });
-    } else {
-      setNivelAudio(60);
     }
-  }, [rol, nombreDocente, nombreEstudianteActivo, crearStreamEstudioEnVivo]);
+    // Conectar video actual a WebRTC P2P inmediatamente
+    if (webrtcRef.current && streamRef.current) {
+      webrtcRef.current.setLocalStream(streamRef.current);
+    }
+  }, [rol, nombreDocente, nombreEstudianteActivo, crearStreamEstudioEnVivo, aulaId, usuario]);
 
   // Iniciar cámara al montar el componente
   useEffect(() => {
     iniciarCamara();
 
     return () => {
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((t) => t.stop());
+        audioStreamRef.current = null;
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
@@ -622,8 +666,9 @@ export default function AulaVirtual({
     };
   }, [iniciarCamara]);
 
-  // Manejar cambios en el toggle de cámara y micrófono
+  // Manejar cambios en el toggle de cámara, micrófono y altavoz
   useEffect(() => {
+    micActivoRef.current = micActivo;
     if (streamRef.current) {
       streamRef.current.getVideoTracks().forEach((track) => {
         track.enabled = camaraActiva;
@@ -632,7 +677,111 @@ export default function AulaVirtual({
         track.enabled = micActivo;
       });
     }
+    if (audioStreamRef.current) {
+      audioStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = micActivo;
+      });
+    }
+    if (voiceFallbackRef.current) {
+      voiceFallbackRef.current.setMicEnabled(micActivo);
+    }
   }, [camaraActiva, micActivo]);
+
+  // Desbloqueo automático de altavoz en el primer toque/clic del usuario (Safari/Chrome móvil)
+  useEffect(() => {
+    const desbloquearAudio = () => {
+      voiceFallbackRef.current?.unlockAudio?.();
+      Object.values(remoteAudioNodesRef.current).forEach((el) => {
+        if (el) {
+          el.muted = !altavozActivoRef.current;
+          el.volume = altavozActivoRef.current ? 1 : 0;
+          el.play?.().then(() => setAudioBloqueado(false)).catch(() => {});
+        }
+      });
+    };
+    window.addEventListener("pointerdown", desbloquearAudio, { passive: true });
+    window.addEventListener("keydown", desbloquearAudio, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", desbloquearAudio);
+      window.removeEventListener("keydown", desbloquearAudio);
+    };
+  }, []);
+
+  // Sincronizar estado de altavoz en todos los reproductores de audio remoto
+  useEffect(() => {
+    altavozActivoRef.current = altavozActivo;
+    voiceFallbackRef.current?.setSpeakerEnabled?.(altavozActivo);
+    Object.values(remoteAudioNodesRef.current).forEach((el) => {
+      if (el) {
+        el.muted = !altavozActivo;
+        el.volume = altavozActivo ? 1 : 0;
+        if (altavozActivo) {
+          el.play?.().then(() => setAudioBloqueado(false)).catch(() => setAudioBloqueado(true));
+        }
+      }
+    });
+  }, [altavozActivo, remoteAudioStreams]);
+
+  // Toggle real de micrófono (solicita permiso bajo demanda si aún no tenía pista de audio)
+  const handleToggleMic = useCallback(async () => {
+    voiceFallbackRef.current?.unlockAudio?.();
+    const nuevo = !micActivoRef.current;
+    micActivoRef.current = nuevo;
+    setMicActivo(nuevo);
+
+    const tieneAudio =
+      (streamRef.current && streamRef.current.getAudioTracks().some((t) => t.readyState === "live")) ||
+      (audioStreamRef.current && audioStreamRef.current.getAudioTracks().some((t) => t.readyState === "live"));
+
+    if (nuevo && !tieneAudio && navigator?.mediaDevices?.getUserMedia) {
+      try {
+        const audioStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        audioStreamRef.current = audioStream;
+        const audioTrack = audioStream.getAudioTracks()[0];
+        if (audioTrack) {
+          audioTrack.enabled = true;
+          if (streamRef.current) {
+            streamRef.current.addTrack(audioTrack);
+            webrtcRef.current?.setLocalStream(streamRef.current);
+          }
+        }
+        voiceFallbackRef.current?.setMicEnabled(true);
+        voiceFallbackRef.current?.startCapture(
+          audioStream,
+          (pcmB64, sampleRate) => {
+            const ws = wsRef.current;
+            if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 90000) {
+              ws.send(JSON.stringify({
+                tipo: "STREAM_AUDIO_PCM",
+                aula_id: aulaId,
+                sender_id: peerIdRef.current,
+                sender_role: rol,
+                sender_name: usuario?.nombre || "Participante",
+                pcm: pcmB64,
+                sampleRate
+              }));
+            }
+          },
+          () => webrtcConectadoRef.current
+        );
+      } catch (err) {
+        console.warn("[Micrófono] Permiso denegado o sin dispositivo:", err);
+        micActivoRef.current = false;
+        setMicActivo(false);
+      }
+    }
+  }, [aulaId, rol, usuario]);
+
+  // Toggle real de altavoz (silenciar / escuchar voz de la clase)
+  const handleToggleAltavoz = useCallback(() => {
+    voiceFallbackRef.current?.unlockAudio?.();
+    const nuevo = !altavozActivoRef.current;
+    altavozActivoRef.current = nuevo;
+    setAltavozActivo(nuevo);
+    if (nuevo) setAudioBloqueado(false);
+  }, []);
 
   // Manejador centralizado para procesar y desplegar intervenciones pedagógicas explícitas del docente
   const procesarEventoIntervencion = useCallback((data) => {
@@ -783,20 +932,93 @@ export default function AulaVirtual({
     const staleStreamTimer = setInterval(() => {
       const ahora = Date.now();
       if (rol === "docente") {
-        setStreamVideoEstudiantes((prev) => {
-          if (prev._ultimoTs && ahora - prev._ultimoTs > 2800) {
-            return {};
-          }
-          return prev;
-        });
+        if (!webrtcConectadoRef.current && ultimoTsVideoEstudianteRef.current > 0 && ahora - ultimoTsVideoEstudianteRef.current > 2800) {
+          ultimoTsVideoEstudianteRef.current = 0;
+          estudianteFrameActivoRef.current = false;
+          setStreamVideoEstudiantes({});
+        }
       } else if (rol === "estudiante") {
-        if (ultimoTsVideoDocenteRef.current > 0 && ahora - ultimoTsVideoDocenteRef.current > 2000) {
+        if (!webrtcConectadoRef.current && ultimoTsVideoDocenteRef.current > 0 && ahora - ultimoTsVideoDocenteRef.current > 2200) {
           ultimoTsVideoDocenteRef.current = 0;
+          docenteFrameActivoRef.current = false;
           setStreamVideoDocente(null);
           setCamaraDocenteActiva(false);
         }
       }
     }, 900);
+
+    // Instanciar motor WebRTC P2P + respaldo de voz WebSocket
+    const voiceFallback = new WsVoiceFallback();
+    voiceFallback.setMicEnabled(micActivoRef.current);
+    voiceFallback.setSpeakerEnabled(altavozActivoRef.current);
+    voiceFallbackRef.current = voiceFallback;
+
+    const webrtcManager = new WebRTCAulaManager({
+      peerId: peerIdRef.current,
+      rol,
+      nombre: usuario?.nombre || (rol === "docente" ? "Docente" : "Estudiante"),
+      sendSignal: (sig) => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ ...sig, aula_id: aulaId }));
+          } catch {}
+        }
+      },
+      onRemoteStream: (remoteId, remoteStream, meta) => {
+        if (desmontado) return;
+        setRemoteAudioStreams((prev) => ({ ...prev, [remoteId]: remoteStream }));
+        if (meta?.rol === "docente" && rol === "estudiante") {
+          setRemoteDocenteStream(remoteStream);
+          if (remoteStream.getVideoTracks().some((t) => t.readyState === "live")) {
+            setCamaraDocenteActiva(true);
+          }
+        } else if (meta?.rol !== "docente" && rol === "docente") {
+          setRemoteEstudianteStream(remoteStream);
+          setCamaraEstudianteRemotaActiva(true);
+        }
+      },
+      onRemoteStreamRemoved: (remoteId, meta) => {
+        if (desmontado) return;
+        setRemoteAudioStreams((prev) => {
+          const next = { ...prev };
+          delete next[remoteId];
+          return next;
+        });
+        if (meta?.rol === "docente" && rol === "estudiante") {
+          setRemoteDocenteStream(null);
+        } else if (meta?.rol !== "docente" && rol === "docente") {
+          setRemoteEstudianteStream(null);
+        }
+      },
+      onConnectionChange: (isConnected) => {
+        webrtcConectadoRef.current = Boolean(isConnected);
+      }
+    });
+    webrtcRef.current = webrtcManager;
+    if (streamRef.current) {
+      webrtcManager.setLocalStream(streamRef.current);
+    }
+
+    // Si ya teníamos audio capturado antes de conectar WS, enlazar captura de respaldo
+    if (audioStreamRef.current) {
+      voiceFallback.startCapture(
+        audioStreamRef.current,
+        (pcmB64, sampleRate) => {
+          if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 90000) {
+            ws.send(JSON.stringify({
+              tipo: "STREAM_AUDIO_PCM",
+              aula_id: aulaId,
+              sender_id: peerIdRef.current,
+              sender_role: rol,
+              sender_name: usuario?.nombre || "Participante",
+              pcm: pcmB64,
+              sampleRate
+            }));
+          }
+        },
+        () => webrtcConectadoRef.current
+      );
+    }
 
     try {
       const wsUrl = getWsAulaUrl(aulaId);
@@ -809,6 +1031,10 @@ export default function AulaVirtual({
             tipo: "join",
             user: datosUsuario
           }));
+          // Anunciar disponibilidad WebRTC P2P para enlazar video HD 30 FPS y voz en vivo
+          setTimeout(() => {
+            if (!desmontado) webrtcManager.announceJoin();
+          }, 250);
         }
         pingIntervalAula = setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -896,12 +1122,31 @@ export default function AulaVirtual({
                 }
               }
             }
+          } else if (
+            mensaje.tipo === "webrtc_join" ||
+            mensaje.tipo === "webrtc_offer" ||
+            mensaje.tipo === "webrtc_answer" ||
+            mensaje.tipo === "webrtc_ice" ||
+            mensaje.tipo === "webrtc_leave"
+          ) {
+            webrtcRef.current?.handleSignal(mensaje);
+          } else if (mensaje.tipo === "STREAM_AUDIO_PCM") {
+            // Reproducir voz de respaldo solo si WebRTC P2P no está conectado y altavoz está activo
+            if (
+              mensaje.sender_id !== peerIdRef.current &&
+              !webrtcConectadoRef.current &&
+              altavozActivoRef.current &&
+              mensaje.pcm
+            ) {
+              voiceFallbackRef.current?.playChunk(mensaje.pcm, mensaje.sampleRate || 16000);
+            }
           } else if (mensaje.tipo === "STREAM_VIDEO_DOCENTE") {
             if (rol === "estudiante") {
               const ahoraLocal = Date.now();
-              if (mensaje.camara_activa === false || !mensaje.stream_data) {
+              if (mensaje.camara_activa === false || (!mensaje.stream_data && !mensaje.webrtc_signal)) {
                 ultimoOffDocenteTsRef.current = ahoraLocal;
                 ultimoTsVideoDocenteRef.current = 0;
+                docenteFrameActivoRef.current = false;
                 setStreamVideoDocente(null);
                 setCamaraDocenteActiva(false);
               } else {
@@ -909,9 +1154,16 @@ export default function AulaVirtual({
                 if (ahoraLocal - ultimoOffDocenteTsRef.current < 900) {
                   return;
                 }
-                ultimoTsVideoDocenteRef.current = ahoraLocal;
-                setStreamVideoDocente(mensaje.stream_data);
                 setCamaraDocenteActiva(true);
+                if (mensaje.stream_data) {
+                  ultimoTsVideoDocenteRef.current = ahoraLocal;
+                  if (docenteFrameActivoRef.current && imgFallbackDocenteRef.current) {
+                    imgFallbackDocenteRef.current.src = mensaje.stream_data;
+                  } else {
+                    docenteFrameActivoRef.current = true;
+                    setStreamVideoDocente(mensaje.stream_data);
+                  }
+                }
               }
             }
           } else if (mensaje.tipo === "STREAM_VIDEO_ESTUDIANTE") {
@@ -921,8 +1173,11 @@ export default function AulaVirtual({
               const claveOff = estId || estNom || "_global";
               const ahoraLocal = Date.now();
 
-              if (mensaje.camara_activa === false || !mensaje.stream_data) {
+              if (mensaje.camara_activa === false || (!mensaje.stream_data && !mensaje.webrtc_signal)) {
                 ultimoOffEstudianteTsRef.current[claveOff] = ahoraLocal;
+                ultimoTsVideoEstudianteRef.current = 0;
+                estudianteFrameActivoRef.current = false;
+                setCamaraEstudianteRemotaActiva(false);
                 setStreamVideoEstudiantes((prev) => {
                   const next = { ...prev };
                   if (estId) delete next[estId];
@@ -941,15 +1196,24 @@ export default function AulaVirtual({
                 if (ahoraLocal - offLocalTs < 900) {
                   return;
                 }
-                setStreamVideoEstudiantes((prev) => ({
-                  ...prev,
-                  ...(estId ? { [estId]: mensaje.stream_data } : {}),
-                  ...(estNom ? { [estNom]: mensaje.stream_data } : {}),
-                  _ultimo: mensaje.stream_data,
-                  _ultimoNombre: estNom,
-                  _ultimoId: estId,
-                  _ultimoTs: ahoraLocal
-                }));
+                setCamaraEstudianteRemotaActiva(true);
+                if (mensaje.stream_data) {
+                  ultimoTsVideoEstudianteRef.current = ahoraLocal;
+                  if (estudianteFrameActivoRef.current && imgFallbackEstudianteRef.current) {
+                    imgFallbackEstudianteRef.current.src = mensaje.stream_data;
+                  } else {
+                    estudianteFrameActivoRef.current = true;
+                    setStreamVideoEstudiantes((prev) => ({
+                      ...prev,
+                      ...(estId ? { [estId]: mensaje.stream_data } : {}),
+                      ...(estNom ? { [estNom]: mensaje.stream_data } : {}),
+                      _ultimo: mensaje.stream_data,
+                      _ultimoNombre: estNom,
+                      _ultimoId: estId,
+                      _ultimoTs: ahoraLocal
+                    }));
+                  }
+                }
               }
             }
           } else if (mensaje.tipo === "pantalla_frame") {
@@ -1013,6 +1277,14 @@ export default function AulaVirtual({
 
     return () => {
       desmontado = true;
+      webrtcConectadoRef.current = false;
+      try { webrtcManager.destroy(); } catch {}
+      try { voiceFallback.destroy(); } catch {}
+      webrtcRef.current = null;
+      voiceFallbackRef.current = null;
+      setRemoteDocenteStream(null);
+      setRemoteEstudianteStream(null);
+      setRemoteAudioStreams({});
       if (staleStreamTimer) clearInterval(staleStreamTimer);
       if (pingIntervalAula) clearInterval(pingIntervalAula);
       if (fallbackTimer) clearInterval(fallbackTimer);
@@ -1066,8 +1338,8 @@ export default function AulaVirtual({
 
     const canvas = canvasDocenteStreamRef.current || document.createElement("canvas");
     canvasDocenteStreamRef.current = canvas;
-    canvas.width = 420;
-    canvas.height = 236;
+    canvas.width = 360;
+    canvas.height = 240;
     const ctx = canvas.getContext("2d", { alpha: false });
 
     const auxVideo = document.createElement("video");
@@ -1079,11 +1351,13 @@ export default function AulaVirtual({
     timerStreamDocenteRef.current = setInterval(() => {
       try {
         if (!camaraActivaRef.current) return;
+        // Si WebRTC P2P ya está transmitiendo video HD fluido (30 FPS), omitir el fallback JPEG
+        if (webrtcConectadoRef.current) return;
         if (typeof document !== "undefined" && document.hidden) return;
         const tracksActivos = streamLocal.getVideoTracks().some((t) => t.enabled && t.readyState === "live");
         if (!tracksActivos) return;
         const ws = wsRef.current;
-        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 120000) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 80000) return;
 
         const vid =
           videoDocenteDomRef.current && videoDocenteDomRef.current.videoWidth > 0
@@ -1094,7 +1368,7 @@ export default function AulaVirtual({
 
         if (vid) {
           ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.42);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.45);
 
           ws.send(
             JSON.stringify({
@@ -1109,7 +1383,7 @@ export default function AulaVirtual({
       } catch (err) {
         // Silencioso por rendimiento continuo
       }
-    }, 200); // ~5 FPS con control de backpressure para evitar congestión en móviles/Render
+    }, 100); // ~10 FPS livianos cuando funciona en modo respaldo WS (sin re-renders en el receptor)
 
     return () => {
       if (timerStreamDocenteRef.current) {
@@ -1135,8 +1409,8 @@ export default function AulaVirtual({
 
     const canvas = canvasEstudianteStreamRef.current || document.createElement("canvas");
     canvasEstudianteStreamRef.current = canvas;
-    canvas.width = 280;
-    canvas.height = 210;
+    canvas.width = 300;
+    canvas.height = 225;
     const ctx = canvas.getContext("2d", { alpha: false });
 
     const auxVideo = document.createElement("video");
@@ -1148,11 +1422,13 @@ export default function AulaVirtual({
     timerStreamEstudianteRef.current = setInterval(() => {
       try {
         if (!camaraActivaRef.current) return;
+        // Si WebRTC P2P ya está conectado, no duplicar tráfico con JPEG
+        if (webrtcConectadoRef.current) return;
         if (typeof document !== "undefined" && document.hidden) return;
         const tracksActivos = streamLocal.getVideoTracks().some((t) => t.enabled && t.readyState === "live");
         if (!tracksActivos) return;
         const ws = wsRef.current;
-        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 100000) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 75000) return;
 
         const vid =
           videoEstudianteRef.current && videoEstudianteRef.current.videoWidth > 0
@@ -1163,7 +1439,7 @@ export default function AulaVirtual({
 
         if (vid) {
           ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.38);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.42);
 
           ws.send(
             JSON.stringify({
@@ -1180,7 +1456,7 @@ export default function AulaVirtual({
       } catch (err) {
         // Silencioso por rendimiento continuo
       }
-    }, 300); // ~3.3 FPS ultraligero para celulares (reduce 75% de CPU y ancho de banda)
+    }, 120); // ~8.3 FPS fluido en modo respaldo WS sin re-renders de React
 
     return () => {
       if (timerStreamEstudianteRef.current) {
@@ -2237,6 +2513,27 @@ export default function AulaVirtual({
             estudiante_id: usuario?.id || "estudiante"
           })
         }).catch(() => {});
+      } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        // Notificar encendido inmediato de cámara a los pares WebRTC conectados
+        if (rol === "estudiante") {
+          wsRef.current.send(JSON.stringify({
+            tipo: "STREAM_VIDEO_ESTUDIANTE",
+            aula_id: aulaId,
+            estudiante: usuario?.nombre || "Estudiante",
+            estudiante_id: usuario?.id || "estudiante",
+            camara_activa: true,
+            webrtc_signal: true,
+            frame_ts: Date.now()
+          }));
+        } else if (rol === "docente") {
+          wsRef.current.send(JSON.stringify({
+            tipo: "STREAM_VIDEO_DOCENTE",
+            aula_id: aulaId,
+            camara_activa: true,
+            webrtc_signal: true,
+            frame_ts: Date.now()
+          }));
+        }
       }
     }
   };
@@ -2341,7 +2638,7 @@ export default function AulaVirtual({
 
           <div className="h-5 w-px bg-slate-200 hidden sm:block shrink-0" />
 
-          {/* Nombre dinámico de la sesión con truncate limpio para no chocar con badges en móvil */}
+          {/* Nombre dinámico de la sesión con truncate limpio */}
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden">
             <h1
               className="text-xs sm:text-sm font-extrabold text-slate-900 tracking-tight truncate min-w-0"
@@ -2349,10 +2646,6 @@ export default function AulaVirtual({
             >
               {clase?.nombre || clase?.titulo || "Modelado BIM"}
             </h1>
-            <span className="hidden md:inline-flex badge-pill bg-rose-50 text-rose-700 border border-rose-200 text-[9px] sm:text-[10px] font-bold shrink-0 whitespace-nowrap">
-              <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
-              <span className="hidden sm:inline">● EN VIVO </span>DENTRO DEL AULA
-            </span>
           </div>
         </div>
 
@@ -2925,46 +3218,6 @@ export default function AulaVirtual({
                     </div>
                   )}
                 </div>
-
-                {/* BARRA HORIZONTAL DE TELEMETRÍA GRUPAL AL PIE DEL ESCENARIO (SOLO DOCENTE) */}
-                {rol === "docente" && (
-                  <div className="shrink-0 bg-gradient-to-r from-slate-900 via-slate-950 to-emerald-950 text-white px-4 py-2.5 border-t border-emerald-500/30 flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex items-center gap-3">
-                      <div className="flex items-center gap-1.5">
-                        <Sparkles size={14} className="text-emerald-400 shrink-0" />
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
-                          Telemetría Grupal
-                        </span>
-                      </div>
-                      <span className="text-base font-black text-emerald-400 font-mono">
-                        {listaEstudiantesActivos.length > 0
-                          ? Math.round(listaEstudiantesActivos.reduce((a, c) => a + (Number(c.atencion) || 85), 0) / listaEstudiantesActivos.length)
-                          : 89}%
-                      </span>
-                      <span className="text-[10px] text-slate-400 hidden sm:inline">
-                        atención promedio
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2 text-[10px] font-mono">
-                      <span className="font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                        {listaEstudiantesActivos.length} Alumnos
-                      </span>
-                      <span className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 ${
-                        micActivo ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
-                      }`}>
-                        {micActivo ? <Mic size={11} /> : <MicOff size={11} />}
-                        <span>{micActivo ? "Mic Activo" : "Silenciado"}</span>
-                      </span>
-                      <span className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 ${
-                        camaraActiva ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
-                      }`}>
-                        {camaraActiva ? <Video size={11} /> : <VideoOff size={11} />}
-                        <span>{camaraActiva ? "Cámara Activa" : "Cámara Off"}</span>
-                      </span>
-                    </div>
-                  </div>
-                )}
               </div>
 
               {/* Tira Lateral de Cámaras (Docente y Estudiante - mismo formato cuadrado/4:3) */}
@@ -3017,11 +3270,32 @@ export default function AulaVirtual({
                         </button>
                       </div>
                     ) : (
-                      /* Feed de Cátedra del Docente para estudiantes */
+                      /* Feed de Cátedra del Docente para estudiantes (WebRTC HD 30 FPS o fallback sin lag) */
                       <div className="absolute inset-0 relative overflow-hidden bg-slate-950 flex items-center justify-center">
-                        {streamVideoDocente ? (
+                        {remoteDocenteStream && remoteDocenteStream.getVideoTracks().some((t) => t.readyState === "live") ? (
+                          <>
+                            <video
+                              ref={(node) => {
+                                if (node && node.srcObject !== remoteDocenteStream) {
+                                  node.srcObject = remoteDocenteStream;
+                                  node.muted = true; // El audio se reproduce en el pool <audio> independiente de cámara
+                                  node.play().catch(() => {});
+                                }
+                              }}
+                              autoPlay
+                              playsInline
+                              muted
+                              className="w-full h-full object-cover select-none"
+                            />
+                            <div className="absolute top-2.5 left-2.5 z-20 bg-rose-600/95 text-white font-mono font-bold text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md border border-white/20">
+                              <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                              <span>EN DIRECTO HD</span>
+                            </div>
+                          </>
+                        ) : streamVideoDocente ? (
                           <>
                             <img
+                              ref={imgFallbackDocenteRef}
                               src={streamVideoDocente}
                               alt={nombreDocente}
                               className="w-full h-full object-cover select-none"
@@ -3120,7 +3394,29 @@ export default function AulaVirtual({
                         </div>
                       )
                     ) : (() => {
-                      /* En modo DOCENTE, este recuadro depende SOLO de la cámara del estudiante (nunca de la cámara local del docente) */
+                      /* En modo DOCENTE, priorizar WebRTC P2P HD (30 FPS) y usar fallback DOM sin re-renders si aún no enlazó */
+                      if (
+                        camaraEstudianteRemotaActiva &&
+                        remoteEstudianteStream &&
+                        remoteEstudianteStream.getVideoTracks().some((t) => t.readyState === "live")
+                      ) {
+                        return (
+                          <video
+                            ref={(node) => {
+                              if (node && node.srcObject !== remoteEstudianteStream) {
+                                node.srcObject = remoteEstudianteStream;
+                                node.muted = true; // El audio se reproduce en el pool <audio>
+                                node.play().catch(() => {});
+                              }
+                            }}
+                            autoPlay
+                            playsInline
+                            muted
+                            className="w-full h-full object-cover select-none"
+                          />
+                        );
+                      }
+
                       const streamEstudiante =
                         (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
                         streamVideoEstudiantes["_ultimo"] ||
@@ -3129,6 +3425,7 @@ export default function AulaVirtual({
                       if (streamEstudiante) {
                         return (
                           <img
+                            ref={imgFallbackEstudianteRef}
                             src={streamEstudiante}
                             alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
                             className="w-full h-full object-cover select-none"
@@ -3745,7 +4042,7 @@ export default function AulaVirtual({
             <div className="md:hidden flex items-center justify-around w-full gap-1">
               {/* 1. Micrófono */}
               <button
-                onClick={() => setMicActivo(!micActivo)}
+                onClick={handleToggleMic}
                 className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                   micActivo
                     ? "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
@@ -3754,6 +4051,19 @@ export default function AulaVirtual({
                 title={micActivo ? "Silenciar micrófono" : "Activar micrófono"}
               >
                 {micActivo ? <Mic size={17} /> : <MicOff size={17} />}
+              </button>
+
+              {/* 1b. Altavoz (Audio entrante) */}
+              <button
+                onClick={handleToggleAltavoz}
+                className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                  altavozActivo
+                    ? "bg-slate-100 text-emerald-700 border border-slate-200 hover:bg-slate-200"
+                    : "bg-amber-600 text-white shadow-amber-600/30"
+                }`}
+                title={altavozActivo ? "Silenciar altavoz" : "Activar altavoz"}
+              >
+                {altavozActivo ? <Volume2 size={17} /> : <VolumeX size={17} />}
               </button>
 
               {/* 2. Cámara */}
@@ -3889,21 +4199,6 @@ export default function AulaVirtual({
                       </span>
                       <ChevronRight size={13} className="text-slate-400" />
                     </button>
-
-                    {/* Ficha Técnica IA */}
-                    <button
-                      onClick={() => {
-                        setModalFichaTesis(true);
-                        setMostrarMenuMasMovil(false);
-                      }}
-                      className="w-full py-2 px-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold flex items-center justify-between border border-indigo-200 cursor-pointer"
-                    >
-                      <span className="flex items-center gap-2">
-                        <Award size={14} className="text-indigo-600" />
-                        <span>Ficha Técnica IA (Tesis)</span>
-                      </span>
-                      <ChevronRight size={13} className="text-indigo-400" />
-                    </button>
                   </div>
                 )}
               </div>
@@ -3937,7 +4232,7 @@ export default function AulaVirtual({
               
               {/* Micrófono Toggle */}
               <button
-                onClick={() => setMicActivo(!micActivo)}
+                onClick={handleToggleMic}
                 className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                   micActivo
                     ? "bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 hover:text-slate-900"
@@ -3946,6 +4241,19 @@ export default function AulaVirtual({
                 title={micActivo ? "Silenciar micrófono" : "Activar micrófono"}
               >
                 {micActivo ? <Mic size={18} /> : <MicOff size={18} />}
+              </button>
+
+              {/* Altavoz Toggle (Escuchar / Silenciar audio de la sala) */}
+              <button
+                onClick={handleToggleAltavoz}
+                className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                  altavozActivo
+                    ? "bg-slate-100 text-emerald-700 border border-slate-200 hover:bg-slate-200"
+                    : "bg-amber-600 text-white shadow-amber-600/30 hover:bg-amber-700"
+                }`}
+                title={altavozActivo ? "Silenciar altavoz" : "Activar altavoz"}
+              >
+                {altavozActivo ? <Volume2 size={18} /> : <VolumeX size={18} />}
               </button>
 
               {/* Cámara Toggle con acceso a opciones */}
@@ -4052,16 +4360,6 @@ export default function AulaVirtual({
                   </div>
                 )}
               </div>
-
-              {/* Botón Ficha Técnica IA para Sustentación de Tesis */}
-              <button
-                onClick={() => setModalFichaTesis(true)}
-                className="h-11 px-3 rounded-2xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs"
-                title="Ficha Técnica y Matriz de Confusión del Modelo IA para Tesis"
-              >
-                <Award size={16} />
-                <span className="hidden md:inline">Ficha IA (Tesis)</span>
-              </button>
 
               {/* Compartir Pantalla Dinámico (Docente y Estudiantes) */}
               <button
@@ -4678,6 +4976,55 @@ export default function AulaVirtual({
             )}
           </div>
         </div>
+      )}
+
+      {/* Pool oculto de reproducción de Audio WebRTC en tiempo real (funciona incluso si las cámaras están apagadas) */}
+      <div className="hidden" aria-hidden="true">
+        {Object.entries(remoteAudioStreams).map(([peerId, rStream]) => (
+          <audio
+            key={peerId}
+            autoPlay
+            playsInline
+            muted={!altavozActivo}
+            ref={(el) => {
+              if (el) {
+                remoteAudioNodesRef.current[peerId] = el;
+                if (el.srcObject !== rStream) {
+                  el.srcObject = rStream;
+                }
+                el.muted = !altavozActivoRef.current;
+                el.volume = altavozActivoRef.current ? 1 : 0;
+                if (altavozActivoRef.current) {
+                  el.play().then(() => setAudioBloqueado(false)).catch(() => setAudioBloqueado(true));
+                }
+              } else {
+                delete remoteAudioNodesRef.current[peerId];
+              }
+            }}
+          />
+        ))}
+      </div>
+
+      {/* Aviso discreto de 1 toque si el navegador móvil bloqueó la reproducción automática del altavoz */}
+      {audioBloqueado && altavozActivo && (
+        <button
+          type="button"
+          onClick={() => {
+            voiceFallbackRef.current?.unlockAudio?.();
+            Object.values(remoteAudioNodesRef.current).forEach((el) => {
+              if (el) {
+                el.muted = false;
+                el.volume = 1;
+                el.play().catch(() => {});
+              }
+            });
+            setAudioBloqueado(false);
+          }}
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xl flex items-center gap-2 cursor-pointer animate-bounce"
+        >
+          <Volume2 size={15} />
+          <span>Toca aquí para activar el altavoz de la clase</span>
+        </button>
       )}
 
       {/* Modal Ficha Técnica y Matriz de Confusión para Sustentación de Tesis */}
