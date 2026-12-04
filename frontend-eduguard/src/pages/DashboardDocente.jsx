@@ -726,6 +726,8 @@ export default function DashboardDocente({
               ws.send(JSON.stringify({
                 tipo: "STREAM_VIDEO_DOCENTE",
                 aula_id: "AULA-101",
+                camara_activa: true,
+                frame_ts: Date.now(),
                 stream_data: frameData
               }));
             } else {
@@ -733,15 +735,17 @@ export default function DashboardDocente({
             }
           }
 
-          // 2. Respaldo HTTP REST solo cada 3 segundos (evita saturar Render con 11 req/s)
-          const ahoraHttp = Date.now();
-          if (ahoraHttp - ultimoRespaldoHttpPantalla >= 3000) {
-            ultimoRespaldoHttpPantalla = ahoraHttp;
-            fetch(`${API_URL}/api/salas/AULA-101/pantalla`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(framePayload)
-            }).catch(() => {});
+          // 2. Respaldo HTTP REST solo para pantalla compartida cada 3 segundos (NO mezclar cámara docente en /pantalla)
+          if (tipo === "pantalla") {
+            const ahoraHttp = Date.now();
+            if (ahoraHttp - ultimoRespaldoHttpPantalla >= 3000) {
+              ultimoRespaldoHttpPantalla = ahoraHttp;
+              fetch(`${API_URL}/api/salas/AULA-101/pantalla`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(framePayload)
+              }).catch(() => {});
+            }
           }
         }
       } catch (e) {
@@ -1033,15 +1037,25 @@ export default function DashboardDocente({
       titulo: "Transmisión detenida"
     };
 
-    if (wsAulaDocenteRef.current && wsAulaDocenteRef.current.readyState === WebSocket.OPEN) {
-      wsAulaDocenteRef.current.send(JSON.stringify({ tipo: "pantalla", pantalla: stopPayload }));
-      wsAulaDocenteRef.current.send(JSON.stringify({
-        tipo: "STREAM_VIDEO_DOCENTE",
-        aula_id: "AULA-101",
-        camara_activa: false,
-        stream_data: null
-      }));
-    }
+    const enviarApagadoDocente = () => {
+      if (wsAulaDocenteRef.current && wsAulaDocenteRef.current.readyState === WebSocket.OPEN) {
+        wsAulaDocenteRef.current.send(JSON.stringify({ tipo: "pantalla", pantalla: stopPayload }));
+        wsAulaDocenteRef.current.send(JSON.stringify({
+          tipo: "STREAM_VIDEO_DOCENTE",
+          aula_id: "AULA-101",
+          camara_activa: false,
+          frame_ts: Date.now(),
+          stream_data: null
+        }));
+      }
+    };
+    enviarApagadoDocente();
+    setTimeout(enviarApagadoDocente, 260);
+    fetch(`${API_URL}/api/salas/AULA-101/camara`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rol: "docente", camara_activa: false })
+    }).catch(() => {});
     fetch(`${API_URL}/api/salas/AULA-101/pantalla`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

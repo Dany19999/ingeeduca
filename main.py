@@ -888,12 +888,55 @@ async def registrar_presencia_sala(aula_id: str, req: PresenciaRequest, db: Sess
 @app.post("/api/salas/{aula_id}/pantalla")
 async def actualizar_pantalla_sala(aula_id: str, req: PantallaCompartidaRequest):
     """Actualiza el estado y fotograma en vivo de pantalla compartida de la sala."""
-    pantalla = sala_manager.actualizar_pantalla(aula_id, req.dict())
-    await sala_manager.broadcast(aula_id, {
+    datos_p = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+    pantalla = sala_manager.actualizar_pantalla(aula_id, datos_p)
+    ev_p = {
         "tipo": "pantalla_actualizada",
         "pantalla": pantalla
-    })
+    }
+    await sala_manager.broadcast(aula_id, ev_p)
+    if not req.isSharing:
+        for other_aid in list(sala_manager.active_websockets.keys()):
+            if other_aid != aula_id:
+                sala_manager.actualizar_pantalla(other_aid, datos_p)
+                await sala_manager.broadcast(other_aid, ev_p)
     return {"ok": True, "pantalla": pantalla}
+
+@app.post("/api/salas/{aula_id}/camara")
+async def actualizar_estado_camara_rest(aula_id: str, payload: dict):
+    """Respaldo REST garantizado para notificar encendido/apagado de cámara a todos los clientes sin frames congelados."""
+    rol_emisor = str(payload.get("rol") or "docente").lower()
+    cam_activa = bool(payload.get("camara_activa", False))
+    evento = (
+        {
+            "tipo": "STREAM_VIDEO_DOCENTE",
+            "aula_id": aula_id,
+            "camara_activa": cam_activa,
+            "stream_data": None if not cam_activa else payload.get("stream_data"),
+            "frame_ts": int(time.time() * 1000)
+        }
+        if rol_emisor == "docente"
+        else {
+            "tipo": "STREAM_VIDEO_ESTUDIANTE",
+            "aula_id": aula_id,
+            "estudiante": payload.get("estudiante") or "Estudiante",
+            "estudiante_id": payload.get("estudiante_id") or "estudiante",
+            "camara_activa": cam_activa,
+            "stream_data": None if not cam_activa else payload.get("stream_data"),
+            "frame_ts": int(time.time() * 1000)
+        }
+    )
+    await sala_manager.broadcast(aula_id, evento)
+    for other_aid in list(sala_manager.active_websockets.keys()):
+        if other_aid != aula_id:
+            await sala_manager.broadcast(other_aid, evento)
+    try:
+        await alerta_manager.broadcast(aula_id, evento)
+        if aula_id != "AULA-101":
+            await alerta_manager.broadcast("AULA-101", evento)
+    except Exception:
+        pass
+    return {"ok": True, "evento": evento["tipo"], "camara_activa": cam_activa}
 
 @app.delete("/api/salas/{aula_id}/presencia/{user_key}")
 async def salir_sala(aula_id: str, user_key: str):
@@ -954,10 +997,16 @@ async def websocket_aula(websocket: WebSocket, aula_id: str):
             elif tipo == "pantalla":
                 pantalla_info = datos.get("pantalla", {})
                 pantalla = sala_manager.actualizar_pantalla(aula_id, pantalla_info)
-                await sala_manager.broadcast(aula_id, {
+                ev_pantalla = {
                     "tipo": "pantalla_actualizada",
                     "pantalla": pantalla
-                })
+                }
+                await sala_manager.broadcast(aula_id, ev_pantalla)
+                if not pantalla.get("isSharing", False):
+                    for other_aid in list(sala_manager.active_websockets.keys()):
+                        if other_aid != aula_id:
+                            sala_manager.actualizar_pantalla(other_aid, pantalla_info)
+                            await sala_manager.broadcast(other_aid, ev_pantalla)
 
             elif tipo == "reaccion":
                 emoji = datos.get("emoji")
