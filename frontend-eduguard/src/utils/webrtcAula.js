@@ -19,6 +19,7 @@ const ICE_CONFIG = {
 export class WebRTCAulaManager {
   constructor({
     peerId,
+    userId = "",
     rol,
     nombre,
     sendSignal,
@@ -27,6 +28,7 @@ export class WebRTCAulaManager {
     onConnectionChange
   }) {
     this.peerId = String(peerId);
+    this.userId = userId != null ? String(userId) : "";
     this.rol = rol || "estudiante";
     this.nombre = nombre || "Participante";
     this.sendSignal = sendSignal;
@@ -35,7 +37,7 @@ export class WebRTCAulaManager {
     this.onConnectionChange = onConnectionChange;
 
     this.localStream = null;
-    this.peers = new Map(); // remoteId -> { pc, rol, nombre, stream, connected }
+    this.peers = new Map(); // remoteId -> { pc, rol, nombre, userId, stream, connected }
     this.pendingCandidates = new Map(); // remoteId -> RTCIceCandidateInit[]
     this.destroyed = false;
   }
@@ -77,6 +79,7 @@ export class WebRTCAulaManager {
         this.sendSignal({
           tipo: "webrtc_offer",
           sender_id: this.peerId,
+          sender_user_id: this.userId,
           sender_role: this.rol,
           sender_name: this.nombre,
           target_id: remoteId,
@@ -91,16 +94,18 @@ export class WebRTCAulaManager {
     this.sendSignal({
       tipo: "webrtc_join",
       sender_id: this.peerId,
+      sender_user_id: this.userId,
       sender_role: this.rol,
       sender_name: this.nombre
     });
   }
 
-  _getOrCreatePeer(remoteId, remoteRole, remoteName) {
+  _getOrCreatePeer(remoteId, remoteRole, remoteName, remoteUserId = "") {
     const existing = this.peers.get(remoteId);
     if (existing && existing.pc.signalingState !== "closed") {
       if (remoteRole) existing.rol = remoteRole;
       if (remoteName) existing.nombre = remoteName;
+      if (remoteUserId) existing.userId = remoteUserId;
       return existing;
     }
 
@@ -109,6 +114,7 @@ export class WebRTCAulaManager {
       pc,
       rol: remoteRole || "estudiante",
       nombre: remoteName || "Participante",
+      userId: remoteUserId || "",
       stream: new MediaStream(),
       connected: false
     };
@@ -128,6 +134,7 @@ export class WebRTCAulaManager {
         this.sendSignal({
           tipo: "webrtc_ice",
           sender_id: this.peerId,
+          sender_user_id: this.userId,
           sender_role: this.rol,
           sender_name: this.nombre,
           target_id: remoteId,
@@ -149,7 +156,8 @@ export class WebRTCAulaManager {
       if (typeof this.onRemoteStream === "function") {
         this.onRemoteStream(remoteId, entry.stream, {
           rol: entry.rol,
-          nombre: entry.nombre
+          nombre: entry.nombre,
+          userId: entry.userId
         });
       }
     };
@@ -194,7 +202,7 @@ export class WebRTCAulaManager {
     this.peers.delete(remoteId);
     this.pendingCandidates.delete(remoteId);
     if (typeof this.onRemoteStreamRemoved === "function") {
-      this.onRemoteStreamRemoved(remoteId, { rol: entry.rol, nombre: entry.nombre });
+      this.onRemoteStreamRemoved(remoteId, { rol: entry.rol, nombre: entry.nombre, userId: entry.userId });
     }
     if (typeof this.onConnectionChange === "function") {
       this.onConnectionChange(this.hasConnectedPeer(), remoteId, entry.rol);
@@ -209,6 +217,7 @@ export class WebRTCAulaManager {
 
     const remoteRole = msg.sender_role || "estudiante";
     const remoteName = msg.sender_name || "Participante";
+    const remoteUserId = msg.sender_user_id != null ? String(msg.sender_user_id) : "";
 
     if (msg.tipo === "webrtc_leave") {
       this._removePeer(remoteId);
@@ -217,7 +226,7 @@ export class WebRTCAulaManager {
 
     if (msg.tipo === "webrtc_join") {
       // Quien ya estaba en la sala inicia la oferta al recién llegado
-      const entry = this._getOrCreatePeer(remoteId, remoteRole, remoteName);
+      const entry = this._getOrCreatePeer(remoteId, remoteRole, remoteName, remoteUserId);
       try {
         // Asegurar recepción de audio y video aunque este peer aún no tenga tracks locales
         if (entry.pc.getTransceivers().length === 0) {
@@ -232,6 +241,7 @@ export class WebRTCAulaManager {
         this.sendSignal({
           tipo: "webrtc_offer",
           sender_id: this.peerId,
+          sender_user_id: this.userId,
           sender_role: this.rol,
           sender_name: this.nombre,
           target_id: remoteId,
@@ -244,7 +254,7 @@ export class WebRTCAulaManager {
     }
 
     if (msg.tipo === "webrtc_offer" && msg.sdp) {
-      const entry = this._getOrCreatePeer(remoteId, remoteRole, remoteName);
+      const entry = this._getOrCreatePeer(remoteId, remoteRole, remoteName, remoteUserId);
       try {
         // Evitar colisión de ofertas (glare): si ambos enviaron offer, cede el peerId menor
         if (entry.pc.signalingState !== "stable") {
@@ -260,6 +270,7 @@ export class WebRTCAulaManager {
         this.sendSignal({
           tipo: "webrtc_answer",
           sender_id: this.peerId,
+          sender_user_id: this.userId,
           sender_role: this.rol,
           sender_name: this.nombre,
           target_id: remoteId,

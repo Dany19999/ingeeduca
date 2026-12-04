@@ -101,7 +101,7 @@ export default function AulaVirtual({
   const [camaraDocenteActiva, setCamaraDocenteActiva] = useState(rol === "docente");
   const camaraActivaRef = useRef(true);
   const ultimoTsVideoDocenteRef = useRef(0);
-  const ultimoTsVideoEstudianteRef = useRef(0);
+  const ultimoTsEstudiantesRef = useRef({});
   const ultimoOffDocenteTsRef = useRef(0);
   const ultimoOffEstudianteTsRef = useRef({});
   const peerIdRef = useRef(`${rol}_${usuario?.id || "u"}_${Math.random().toString(36).slice(2, 7)}`);
@@ -109,13 +109,13 @@ export default function AulaVirtual({
   const voiceFallbackRef = useRef(null);
   const webrtcConectadoRef = useRef(false);
   const [remoteDocenteStream, setRemoteDocenteStream] = useState(null);
-  const [remoteEstudianteStream, setRemoteEstudianteStream] = useState(null);
-  const [camaraEstudianteRemotaActiva, setCamaraEstudianteRemotaActiva] = useState(true);
+  const [remoteEstudiantesStreams, setRemoteEstudiantesStreams] = useState({});
+  const [camarasEstudiantesActivas, setCamarasEstudiantesActivas] = useState({});
   const [remoteAudioStreams, setRemoteAudioStreams] = useState({});
   const imgFallbackDocenteRef = useRef(null);
-  const imgFallbackEstudianteRef = useRef(null);
+  const imgFallbackEstudiantesRef = useRef({});
   const docenteFrameActivoRef = useRef(false);
-  const estudianteFrameActivoRef = useRef(false);
+  const estudianteFramesActivosRef = useRef({});
   const audioStreamRef = useRef(null);
   const remoteAudioNodesRef = useRef({});
   const [pantallaCompartida, setPantallaCompartida] = useState(true);
@@ -928,17 +928,30 @@ export default function AulaVirtual({
     }, 3500);
 
     let pingIntervalAula = null;
-    // Watchdog anti-congelamiento bidireccional: limpia frames si dejan de llegar > 2.0s (docente) o 2.8s (estudiante)
+    // Watchdog anti-congelamiento multi-participante: limpia frames obsoletos por estudiante y docente
     const staleStreamTimer = setInterval(() => {
       const ahora = Date.now();
-      if (rol === "docente") {
-        if (!webrtcConectadoRef.current && ultimoTsVideoEstudianteRef.current > 0 && ahora - ultimoTsVideoEstudianteRef.current > 2800) {
-          ultimoTsVideoEstudianteRef.current = 0;
-          estudianteFrameActivoRef.current = false;
-          setStreamVideoEstudiantes({});
+      if (!webrtcConectadoRef.current) {
+        const expirados = [];
+        for (const [clave, ts] of Object.entries(ultimoTsEstudiantesRef.current)) {
+          if (ts > 0 && ahora - ts > 3200) {
+            expirados.push(clave);
+          }
         }
-      } else if (rol === "estudiante") {
-        if (!webrtcConectadoRef.current && ultimoTsVideoDocenteRef.current > 0 && ahora - ultimoTsVideoDocenteRef.current > 2200) {
+        if (expirados.length > 0) {
+          expirados.forEach((clave) => {
+            delete ultimoTsEstudiantesRef.current[clave];
+            delete estudianteFramesActivosRef.current[clave];
+          });
+          setStreamVideoEstudiantes((prev) => {
+            const next = { ...prev };
+            expirados.forEach((k) => { delete next[k]; });
+            return next;
+          });
+        }
+      }
+      if (rol === "estudiante") {
+        if (!webrtcConectadoRef.current && ultimoTsVideoDocenteRef.current > 0 && ahora - ultimoTsVideoDocenteRef.current > 2400) {
           ultimoTsVideoDocenteRef.current = 0;
           docenteFrameActivoRef.current = false;
           setStreamVideoDocente(null);
@@ -947,7 +960,7 @@ export default function AulaVirtual({
       }
     }, 900);
 
-    // Instanciar motor WebRTC P2P + respaldo de voz WebSocket
+    // Instanciar motor WebRTC P2P Multi-Participante (4+ cámaras) + respaldo de voz WebSocket
     const voiceFallback = new WsVoiceFallback();
     voiceFallback.setMicEnabled(micActivoRef.current);
     voiceFallback.setSpeakerEnabled(altavozActivoRef.current);
@@ -955,6 +968,7 @@ export default function AulaVirtual({
 
     const webrtcManager = new WebRTCAulaManager({
       peerId: peerIdRef.current,
+      userId: usuario?.id != null ? String(usuario.id) : "",
       rol,
       nombre: usuario?.nombre || (rol === "docente" ? "Docente" : "Estudiante"),
       sendSignal: (sig) => {
@@ -972,9 +986,24 @@ export default function AulaVirtual({
           if (remoteStream.getVideoTracks().some((t) => t.readyState === "live")) {
             setCamaraDocenteActiva(true);
           }
-        } else if (meta?.rol !== "docente" && rol === "docente") {
-          setRemoteEstudianteStream(remoteStream);
-          setCamaraEstudianteRemotaActiva(true);
+        } else if (meta?.rol !== "docente") {
+          const clavePeer = meta?.userId || meta?.nombre || remoteId;
+          setRemoteEstudiantesStreams((prev) => ({
+            ...prev,
+            [remoteId]: {
+              peerId: remoteId,
+              stream: remoteStream,
+              nombre: meta?.nombre || "Estudiante",
+              userId: meta?.userId || "",
+              rol: meta?.rol || "estudiante"
+            }
+          }));
+          setCamarasEstudiantesActivas((prev) => ({
+            ...prev,
+            [remoteId]: true,
+            ...(clavePeer ? { [clavePeer]: true } : {}),
+            ...(meta?.nombre ? { [meta.nombre]: true } : {})
+          }));
         }
       },
       onRemoteStreamRemoved: (remoteId, meta) => {
@@ -986,8 +1015,12 @@ export default function AulaVirtual({
         });
         if (meta?.rol === "docente" && rol === "estudiante") {
           setRemoteDocenteStream(null);
-        } else if (meta?.rol !== "docente" && rol === "docente") {
-          setRemoteEstudianteStream(null);
+        } else if (meta?.rol !== "docente") {
+          setRemoteEstudiantesStreams((prev) => {
+            const next = { ...prev };
+            delete next[remoteId];
+            return next;
+          });
         }
       },
       onConnectionChange: (isConnected) => {
@@ -1167,52 +1200,68 @@ export default function AulaVirtual({
               }
             }
           } else if (mensaje.tipo === "STREAM_VIDEO_ESTUDIANTE") {
-            if (rol === "docente") {
-              const estId = mensaje.estudiante_id ? String(mensaje.estudiante_id) : "";
-              const estNom = mensaje.estudiante || "";
-              const claveOff = estId || estNom || "_global";
-              const ahoraLocal = Date.now();
+            // Tanto el docente como los demás compañeros pueden recibir cámaras de múltiples estudiantes (4+ personas)
+            const estId = mensaje.estudiante_id ? String(mensaje.estudiante_id) : "";
+            const estNom = mensaje.estudiante || "";
+            const miIdStr = usuario?.id != null ? String(usuario.id) : "";
+            const miNomStr = (usuario?.nombre || "").trim().toLowerCase();
+            const esPropio =
+              rol === "estudiante" &&
+              ((estId && miIdStr && estId === miIdStr) ||
+                (estNom && miNomStr && estNom.trim().toLowerCase() === miNomStr));
+            if (esPropio) return;
 
-              if (mensaje.camara_activa === false || (!mensaje.stream_data && !mensaje.webrtc_signal)) {
-                ultimoOffEstudianteTsRef.current[claveOff] = ahoraLocal;
-                ultimoTsVideoEstudianteRef.current = 0;
-                estudianteFrameActivoRef.current = false;
-                setCamaraEstudianteRemotaActiva(false);
-                setStreamVideoEstudiantes((prev) => {
-                  const next = { ...prev };
-                  if (estId) delete next[estId];
-                  if (estNom) delete next[estNom];
-                  if (!estNom || next._ultimoNombre === estNom || next._ultimoId === estId) {
-                    delete next._ultimo;
-                    delete next._ultimoNombre;
-                    delete next._ultimoId;
-                    delete next._ultimoTs;
-                  }
-                  return next;
-                });
-              } else {
-                // Ventana de bloqueo local de 900ms (inmune a desfases de reloj entre dispositivos)
-                const offLocalTs = ultimoOffEstudianteTsRef.current[claveOff] || 0;
-                if (ahoraLocal - offLocalTs < 900) {
-                  return;
-                }
-                setCamaraEstudianteRemotaActiva(true);
-                if (mensaje.stream_data) {
-                  ultimoTsVideoEstudianteRef.current = ahoraLocal;
-                  if (estudianteFrameActivoRef.current && imgFallbackEstudianteRef.current) {
-                    imgFallbackEstudianteRef.current.src = mensaje.stream_data;
-                  } else {
-                    estudianteFrameActivoRef.current = true;
-                    setStreamVideoEstudiantes((prev) => ({
-                      ...prev,
-                      ...(estId ? { [estId]: mensaje.stream_data } : {}),
-                      ...(estNom ? { [estNom]: mensaje.stream_data } : {}),
-                      _ultimo: mensaje.stream_data,
-                      _ultimoNombre: estNom,
-                      _ultimoId: estId,
-                      _ultimoTs: ahoraLocal
-                    }));
-                  }
+            const clave = estId || estNom || "_global";
+            const ahoraLocal = Date.now();
+
+            if (mensaje.camara_activa === false || (!mensaje.stream_data && !mensaje.webrtc_signal)) {
+              ultimoOffEstudianteTsRef.current[clave] = ahoraLocal;
+              delete ultimoTsEstudiantesRef.current[clave];
+              delete estudianteFramesActivosRef.current[clave];
+              if (estNom) delete estudianteFramesActivosRef.current[estNom];
+              setCamarasEstudiantesActivas((prev) => ({
+                ...prev,
+                [clave]: false,
+                ...(estId ? { [estId]: false } : {}),
+                ...(estNom ? { [estNom]: false } : {})
+              }));
+              setStreamVideoEstudiantes((prev) => {
+                const next = { ...prev };
+                if (estId) delete next[estId];
+                if (estNom) delete next[estNom];
+                delete next[clave];
+                return next;
+              });
+            } else {
+              // Ventana de bloqueo local de 900ms (inmune a desfases de reloj entre dispositivos)
+              const offLocalTs = ultimoOffEstudianteTsRef.current[clave] || 0;
+              if (ahoraLocal - offLocalTs < 900) {
+                return;
+              }
+              setCamarasEstudiantesActivas((prev) => {
+                if (prev[clave] === true && (!estNom || prev[estNom] === true)) return prev;
+                return {
+                  ...prev,
+                  [clave]: true,
+                  ...(estId ? { [estId]: true } : {}),
+                  ...(estNom ? { [estNom]: true } : {})
+                };
+              });
+              if (mensaje.stream_data) {
+                ultimoTsEstudiantesRef.current[clave] = ahoraLocal;
+                const imgEl =
+                  imgFallbackEstudiantesRef.current[clave] ||
+                  (estNom ? imgFallbackEstudiantesRef.current[estNom] : null);
+                if (estudianteFramesActivosRef.current[clave] && imgEl) {
+                  imgEl.src = mensaje.stream_data;
+                } else {
+                  estudianteFramesActivosRef.current[clave] = true;
+                  setStreamVideoEstudiantes((prev) => ({
+                    ...prev,
+                    [clave]: mensaje.stream_data,
+                    ...(estId ? { [estId]: mensaje.stream_data } : {}),
+                    ...(estNom ? { [estNom]: mensaje.stream_data } : {})
+                  }));
                 }
               }
             }
@@ -1283,7 +1332,8 @@ export default function AulaVirtual({
       webrtcRef.current = null;
       voiceFallbackRef.current = null;
       setRemoteDocenteStream(null);
-      setRemoteEstudianteStream(null);
+      setRemoteEstudiantesStreams({});
+      setCamarasEstudiantesActivas({});
       setRemoteAudioStreams({});
       if (staleStreamTimer) clearInterval(staleStreamTimer);
       if (pingIntervalAula) clearInterval(pingIntervalAula);
@@ -2635,6 +2685,96 @@ export default function AulaVirtual({
     }
   };
 
+  // Lista unificada de TODOS los estudiantes remotos en sala (soporta 4, 6+ cámaras simultáneas sin límite de 2)
+  const estudiantesRemotosVisibles = (() => {
+    const mapa = new Map();
+    const miIdStr = usuario?.id != null ? String(usuario.id) : "";
+    const miNomNorm = (usuario?.nombre || "").trim().toLowerCase();
+
+    const esYoMismo = (idVal, nomVal) => {
+      if (rol !== "estudiante") return false;
+      const idStr = idVal != null ? String(idVal) : "";
+      const nomNorm = (nomVal || "").trim().toLowerCase();
+      return Boolean((idStr && miIdStr && idStr === miIdStr) || (nomNorm && miNomNorm && nomNorm === miNomNorm));
+    };
+
+    listaEstudiantesActivos.forEach((est) => {
+      if (!est) return;
+      if (esYoMismo(est.id, est.nombre)) return;
+      const clave = est.id != null ? `id_${est.id}` : `nom_${(est.nombre || "est").trim().toLowerCase()}`;
+      if (!mapa.has(clave)) {
+        mapa.set(clave, {
+          id: est.id ?? null,
+          nombre: est.nombre || "Estudiante",
+          emocion: est.emocion || "Atento",
+          atencion: est.atencion ?? 95,
+          softwareActivo: est.softwareActivo || "Revit 2026",
+          tiempoConexion: est.tiempoConexion || "En vivo"
+        });
+      }
+    });
+
+    Object.values(remoteEstudiantesStreams).forEach((peer) => {
+      if (!peer) return;
+      if (esYoMismo(peer.userId, peer.nombre)) return;
+      const existente = Array.from(mapa.values()).find(
+        (e) =>
+          (peer.userId && e.id != null && String(e.id) === String(peer.userId)) ||
+          (peer.nombre && e.nombre && e.nombre.trim().toLowerCase() === peer.nombre.trim().toLowerCase())
+      );
+      if (existente) {
+        existente.peerId = peer.peerId;
+      } else {
+        const clave = peer.userId ? `id_${peer.userId}` : `peer_${peer.peerId}`;
+        mapa.set(clave, {
+          id: peer.userId || null,
+          peerId: peer.peerId,
+          nombre: peer.nombre || "Estudiante",
+          emocion: "Atento",
+          atencion: 95,
+          softwareActivo: "Revit 2026",
+          tiempoConexion: "En vivo"
+        });
+      }
+    });
+
+    return Array.from(mapa.values());
+  })();
+
+  const obtenerFeedEstudiante = (est) => {
+    const idStr = est?.id != null ? String(est.id) : "";
+    const nomStr = (est?.nombre || "").trim();
+    const nomLower = nomStr.toLowerCase();
+    const claveDom = idStr || nomStr || est?.peerId || "est";
+
+    const peerMatch = Object.values(remoteEstudiantesStreams).find(
+      (p) =>
+        (est?.peerId && p.peerId === est.peerId) ||
+        (idStr && p.userId && String(p.userId) === idStr) ||
+        (nomLower && p.nombre && p.nombre.trim().toLowerCase() === nomLower)
+    );
+
+    const camaraOn =
+      camarasEstudiantesActivas[claveDom] !== false &&
+      (!nomStr || camarasEstudiantesActivas[nomStr] !== false) &&
+      (!peerMatch?.peerId || camarasEstudiantesActivas[peerMatch.peerId] !== false);
+
+    const webrtcStream =
+      camaraOn && peerMatch?.stream && peerMatch.stream.getVideoTracks().some((t) => t.readyState === "live")
+        ? peerMatch.stream
+        : null;
+
+    const fallbackImg =
+      camaraOn
+        ? (idStr && streamVideoEstudiantes[idStr]) ||
+          (nomStr && streamVideoEstudiantes[nomStr]) ||
+          streamVideoEstudiantes[claveDom] ||
+          null
+        : null;
+
+    return { webrtcStream, fallbackImg, claveDom, camaraOn };
+  };
+
   return (
     <div
       className={`flex flex-col h-screen supports-[height:100dvh]:h-[100dvh] w-full ${getFondoStyles()} font-sans overflow-hidden select-none relative transition-colors duration-500`}
@@ -2741,8 +2881,8 @@ export default function AulaVirtual({
             )}
           </div>
 
-          {/* Toggle de Vistas (Escenario vs Cuadrícula) */}
-          <div className="hidden lg:flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
+          {/* Toggle de Vistas (Escenario vs Galería 4+ personas) */}
+          <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
             <button
               onClick={() => setModoDiseno("escenario")}
               className={`p-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 ${
@@ -2750,10 +2890,10 @@ export default function AulaVirtual({
                   ? "bg-white text-emerald-700 shadow-xs border border-slate-200/80 font-bold"
                   : "text-slate-600 hover:text-slate-900"
               }`}
-              title="Vista Escenario con BIM al centro"
+              title="Vista Escenario con pantalla compartida y cámaras"
             >
               <Layout size={14} />
-              <span className="text-[11px] pr-1">Escenario</span>
+              <span className="hidden sm:inline text-[11px] pr-1">Escenario</span>
             </button>
             <button
               onClick={() => setModoDiseno("cuadricula")}
@@ -2762,10 +2902,10 @@ export default function AulaVirtual({
                   ? "bg-white text-emerald-700 shadow-xs border border-slate-200/80 font-bold"
                   : "text-slate-600 hover:text-slate-900"
               }`}
-              title="Vista Cuadrícula / Galería de Cámaras"
+              title="Vista Galería (4+ cámaras en simultáneo)"
             >
               <Grid size={14} />
-              <span className="text-[11px] pr-1">Galería</span>
+              <span className="hidden sm:inline text-[11px] pr-1">Galería</span>
             </button>
           </div>
 
@@ -3265,12 +3405,12 @@ export default function AulaVirtual({
                 </div>
               </div>
 
-              {/* Tira Lateral de Cámaras (Docente y Estudiante - mismo formato cuadrado/4:3) */}
+              {/* Tira Lateral de Cámaras Multi-Participante (Soporta 4, 6+ personas simultáneamente) */}
               {!pantallaMaximizada && (
-                <div className="w-full lg:w-80 flex flex-col gap-2.5 sm:gap-3 shrink-0 lg:overflow-y-auto lg:max-h-full lg:pr-0.5">
+                <div className="w-full lg:w-[340px] xl:w-[380px] flex flex-col gap-2.5 sm:gap-3 shrink-0 lg:overflow-y-auto lg:max-h-full lg:pr-0.5">
                 
-                {/* Contenedor de Cámaras: en móvil van lado a lado (2 columnas limpias) para que la pantalla compartida y el chat queden visibles y ordenados */}
-                <div className="grid grid-cols-2 gap-2 md:flex md:flex-col md:gap-3">
+                {/* Contenedor de Cámaras: en móvil y cuando hay 2+ alumnos se organiza en cuadrícula 2 columnas (4+ cámaras visibles) */}
+                <div className="grid grid-cols-2 gap-2 md:flex md:flex-col md:gap-2.5">
                 {/* 1. MÓDULO CÁMARA DEL DOCENTE */}
                 <div
                   onClick={() => {
@@ -3403,172 +3543,251 @@ export default function AulaVirtual({
                   </div>
                 </div>
 
-                {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE (MISMO FORMATO CUADRADO/4:3 QUE EL DOCENTE) */}
-                <div className="w-full shrink-0 rounded-2xl bg-white border-2 border-indigo-400/70 hover:border-indigo-500 transition-all overflow-hidden shadow-sm flex flex-col group">
-                  {/* Contenedor de video con exactamente la misma altura/proporción que la cámara del docente */}
-                  <div className="relative w-full aspect-[4/3] md:h-[210px] bg-slate-950 overflow-hidden shrink-0">
-                    {rol === "estudiante" ? (
-                      camaraActiva ? (
-                        estadoCamara === "activa" && streamLocal ? (
-                          <video
-                            ref={setVideoRef}
-                            autoPlay
-                            muted
-                            playsInline
-                            className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
-                          />
-                        ) : (
-                          <div className="absolute inset-0 bg-gradient-to-br from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center text-center p-3">
-                            <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-md mb-2">
-                              {usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES"}
+                {/* 2. MÓDULO CÁMARA DEL ESTUDIANTE LOCAL (SI ES ESTUDIANTE) O CUADRÍCULA DE TODOS LOS ESTUDIANTES (4+ PERSONAS) */}
+                {rol === "estudiante" ? (
+                  <>
+                    <div className="w-full shrink-0 rounded-2xl bg-white border-2 border-indigo-400/70 hover:border-indigo-500 transition-all overflow-hidden shadow-sm flex flex-col group">
+                      <div className="relative w-full aspect-[4/3] md:h-[190px] bg-slate-950 overflow-hidden shrink-0">
+                        {camaraActiva ? (
+                          estadoCamara === "activa" && streamLocal ? (
+                            <video
+                              ref={setVideoRef}
+                              autoPlay
+                              muted
+                              playsInline
+                              className={`absolute inset-0 w-full h-full object-cover ${streamLocal?._isVirtual ? "" : "scale-x-[-1]"}`}
+                            />
+                          ) : (
+                            <div className="absolute inset-0 bg-gradient-to-br from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center text-center p-3">
+                              <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-base shadow-md mb-1.5">
+                                {usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES"}
+                              </div>
+                              <span className="text-xs font-bold text-slate-900 truncate max-w-[180px]">{nombreEstudianteActivo}</span>
+                              <button
+                                onClick={() => iniciarCamara()}
+                                className="mt-1.5 text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-300 flex items-center gap-1 transition-all cursor-pointer shadow-xs active:scale-95"
+                              >
+                                <Camera size={11} />
+                                <span>Encender</span>
+                              </button>
                             </div>
-                            <span className="text-xs font-bold text-slate-900 truncate max-w-[200px]">{nombreEstudianteActivo}</span>
+                          )
+                        ) : (
+                          <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs gap-1.5">
+                            <VideoOff size={24} className="text-slate-400" />
+                            <span>Tu cámara está apagada</span>
+                          </div>
+                        )}
+
+                        {(() => {
+                          const st = obtenerDatosEstado(emocionActual);
+                          return (
+                            <span className={`absolute top-2 right-2 z-10 badge-pill text-[10px] font-bold border shadow-sm backdrop-blur-md ${st.badge}`}>
+                              {st.emoji} {st.nombre} • {scoreAtencion}%
+                            </span>
+                          );
+                        })()}
+
+                        <div className="absolute inset-x-0 bottom-0 z-10 px-2.5 py-1.5 bg-gradient-to-t from-black/65 via-black/25 to-transparent flex items-center justify-between pointer-events-none">
+                          <span className="text-[11px] font-semibold text-white truncate max-w-[85%] drop-shadow-xs">
+                            {nombreEstudianteActivo} (Tú)
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Barra inferior FUERA del video (visible en escritorio dentro de la tarjeta) */}
+                      <div className="hidden md:flex px-2.5 py-2 bg-white border-t border-slate-100 flex-col gap-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-slate-500 font-medium truncate">
+                            {iaPrediccionInfo?.motivo || "Detección facial activa"}
+                          </span>
+                          {modeloCargado && (
                             <button
-                              onClick={() => iniciarCamara()}
-                              className="mt-2 text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-300 flex items-center gap-1 transition-all cursor-pointer shadow-xs active:scale-95"
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                modeloIaRef.current?.resetCalibration?.();
+                              }}
+                              title="Recalibrar postura y rostro neutro"
+                              className="shrink-0 text-[9px] text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 font-semibold px-2 py-0.5 rounded-full border border-emerald-200 cursor-pointer transition-colors"
                             >
-                              <Camera size={11} />
-                              <span>Encender Cámara</span>
+                              Recalibrar
                             </button>
-                          </div>
-                        )
-                      ) : (
-                        <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-slate-500 text-xs gap-1.5">
-                          <VideoOff size={26} className="text-slate-400" />
-                          <span>Tu cámara está apagada</span>
+                          )}
                         </div>
-                      )
-                    ) : (() => {
-                      /* En modo DOCENTE, priorizar WebRTC P2P HD (30 FPS) y usar fallback DOM sin re-renders si aún no enlazó */
-                      if (
-                        camaraEstudianteRemotaActiva &&
-                        remoteEstudianteStream &&
-                        remoteEstudianteStream.getVideoTracks().some((t) => t.readyState === "live")
-                      ) {
-                        return (
-                          <video
-                            ref={(node) => {
-                              if (node && node.srcObject !== remoteEstudianteStream) {
-                                node.srcObject = remoteEstudianteStream;
-                                node.muted = true; // El audio se reproduce en el pool <audio>
-                                node.play().catch(() => {});
-                              }
-                            }}
-                            autoPlay
-                            playsInline
-                            muted
-                            className="w-full h-full object-cover select-none"
-                          />
-                        );
-                      }
+                        <div className="grid grid-cols-4 gap-1">
+                          {[
+                            { id: "Atento", label: "Atento", emoji: "🎯" },
+                            { id: "Distraído", label: "Distraído", emoji: "📱" },
+                            { id: "Triste", label: "Triste", emoji: "😢" },
+                            { id: "Alegre", label: "Alegre", emoji: "😊" }
+                          ].map((st) => (
+                            <button
+                              key={st.id}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                cambiarEstadoManual(st.id);
+                              }}
+                              className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
+                                emocionActual === st.id
+                                  ? "bg-slate-900 text-white border-slate-900 shadow-xs"
+                                  : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900"
+                              }`}
+                              title={`Marcar estado: ${st.label}`}
+                            >
+                              <span>{st.emoji}</span>
+                              <span className="truncate">{st.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
 
-                      const streamEstudiante =
-                        (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
-                        streamVideoEstudiantes["_ultimo"] ||
-                        null;
-
-                      if (streamEstudiante) {
-                        return (
-                          <img
-                            ref={imgFallbackEstudianteRef}
-                            src={streamEstudiante}
-                            alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
-                            className="w-full h-full object-cover select-none"
-                          />
-                        );
-                      }
-
+                    {/* Cámaras en vivo de TODOS los demás compañeros (permite ver 4+ personas simultáneamente) */}
+                    {estudiantesRemotosVisibles.map((comp, idx) => {
+                      const { webrtcStream, fallbackImg, claveDom } = obtenerFeedEstudiante(comp);
+                      const st = obtenerDatosEstado(comp.emocion || "Atento");
+                      const inicialesComp = (comp.nombre || "ES").split(" ").filter(Boolean).map((n) => n[0]).slice(0, 2).join("").toUpperCase();
                       return (
-                        <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-center p-3 text-slate-500 gap-1.5">
-                          <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-sm">
-                            {inicialesEstudianteMuestra}
+                        <div
+                          key={claveDom || idx}
+                          className="w-full shrink-0 rounded-2xl bg-slate-950 border-2 border-slate-300/80 overflow-hidden shadow-sm relative aspect-[4/3] md:h-[155px]"
+                        >
+                          {webrtcStream ? (
+                            <video
+                              ref={(node) => {
+                                if (node && node.srcObject !== webrtcStream) {
+                                  node.srcObject = webrtcStream;
+                                  node.muted = true;
+                                  node.play().catch(() => {});
+                                }
+                              }}
+                              autoPlay
+                              playsInline
+                              muted
+                              className="w-full h-full object-cover select-none"
+                            />
+                          ) : fallbackImg ? (
+                            <img
+                              ref={(el) => {
+                                if (el) imgFallbackEstudiantesRef.current[claveDom] = el;
+                                else delete imgFallbackEstudiantesRef.current[claveDom];
+                              }}
+                              src={fallbackImg}
+                              alt={comp.nombre}
+                              className="w-full h-full object-cover select-none"
+                            />
+                          ) : (
+                            <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-center p-2 text-slate-500 gap-1">
+                              <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-teal-600 to-emerald-600 flex items-center justify-center font-black text-white text-sm shadow-sm">
+                                {inicialesComp}
+                              </div>
+                              <span className="text-[11px] font-bold text-slate-800 truncate max-w-[140px]">{comp.nombre}</span>
+                              <span className="text-[9px] text-slate-500 flex items-center gap-1">
+                                <VideoOff size={10} />
+                                <span>Cámara apagada</span>
+                              </span>
+                            </div>
+                          )}
+
+                          <span className={`absolute top-2 right-2 z-10 badge-pill text-[9px] font-bold border shadow-sm backdrop-blur-md ${st.badge}`}>
+                            {st.emoji} {comp.atencion}%
+                          </span>
+
+                          <div className="absolute inset-x-0 bottom-0 z-10 px-2 py-1 bg-gradient-to-t from-black/70 via-black/30 to-transparent pointer-events-none">
+                            <span className="text-[10.5px] font-semibold text-white truncate block drop-shadow-xs">
+                              {comp.nombre}
+                            </span>
                           </div>
-                          <span className="text-xs font-bold text-slate-800 truncate max-w-[200px]">
-                            {alumnoMuestra?.nombre || "Esperando estudiantes..."}
-                          </span>
-                          <span className="text-[10px] text-slate-500 flex items-center gap-1 font-medium">
-                            <VideoOff size={12} className="text-slate-400" />
-                            <span>{alumnoMuestra ? "Cámara del alumno apagada" : "Sin alumnos conectados"}</span>
-                          </span>
                         </div>
                       );
-                    })()}
-
-                    {/* Badge único y discreto en esquina superior derecha (sin tapar el rostro) */}
-                    {(() => {
-                      const st = obtenerDatosEstado(rol === "docente" ? (alumnoMuestra?.emocion || "Atento") : emocionActual);
-                      return (
-                        <span className={`absolute top-2.5 right-2.5 z-10 badge-pill text-[10px] font-bold border shadow-sm backdrop-blur-md ${st.badge}`}>
-                          {st.emoji} {st.nombre} • {rol === "docente" ? (alumnoMuestra?.atencion || 95) : scoreAtencion}%
-                        </span>
-                      );
-                    })()}
-
-                    {/* Nombre sutil sobre degradado inferior mínimo (nunca tapa la cara) */}
-                    <div className="absolute inset-x-0 bottom-0 z-10 px-2.5 py-1.5 bg-gradient-to-t from-black/65 via-black/25 to-transparent flex items-center justify-between pointer-events-none">
-                      <span className="text-[11px] font-semibold text-white truncate max-w-[75%] drop-shadow-xs">
-                        {rol === "docente"
-                          ? (alumnoMuestra?.nombre || "Esperando estudiantes...")
-                          : `${nombreEstudianteActivo} (Tú)`}
+                    })}
+                  </>
+                ) : estudiantesRemotosVisibles.length === 0 ? (
+                  <div className="w-full shrink-0 rounded-2xl bg-white border-2 border-indigo-400/70 overflow-hidden shadow-sm relative aspect-[4/3] md:h-[195px]">
+                    <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-center p-3 text-slate-500 gap-1.5">
+                      <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-lg shadow-sm">
+                        --
+                      </div>
+                      <span className="text-xs font-bold text-slate-800">Esperando estudiantes...</span>
+                      <span className="text-[10px] text-slate-500 flex items-center gap-1 font-medium">
+                        <VideoOff size={12} className="text-slate-400" />
+                        <span>Soporta 4+ cámaras en vivo</span>
                       </span>
-                      {rol === "docente" && (
-                        <span className="text-[9px] font-bold text-emerald-300 uppercase tracking-wider">
-                          En vivo
-                        </span>
-                      )}
                     </div>
                   </div>
+                ) : (
+                  /* En modo DOCENTE: cuadrícula dinámica con TODOS los alumnos conectados (1 en grande, 2+ en 2 columnas para ver 4+ personas simultáneamente) */
+                  <div className={`col-span-2 md:col-span-1 w-full grid gap-2 ${
+                    estudiantesRemotosVisibles.length === 1 ? "grid-cols-1" : "grid-cols-2"
+                  }`}>
+                    {estudiantesRemotosVisibles.map((est, idx) => {
+                      const { webrtcStream, fallbackImg, claveDom } = obtenerFeedEstudiante(est);
+                      const st = obtenerDatosEstado(est.emocion || "Atento");
+                      const inicialesEst = (est.nombre || "ES").split(" ").filter(Boolean).map((n) => n[0]).slice(0, 2).join("").toUpperCase();
+                      const esUnico = estudiantesRemotosVisibles.length === 1;
+                      return (
+                        <div
+                          key={claveDom || idx}
+                          className={`w-full shrink-0 rounded-2xl bg-slate-950 border-2 border-indigo-400/70 hover:border-indigo-500 transition-all overflow-hidden shadow-sm relative aspect-[4/3] ${
+                            esUnico ? "md:h-[205px]" : "md:h-[145px]"
+                          }`}
+                        >
+                          {webrtcStream ? (
+                            <video
+                              ref={(node) => {
+                                if (node && node.srcObject !== webrtcStream) {
+                                  node.srcObject = webrtcStream;
+                                  node.muted = true;
+                                  node.play().catch(() => {});
+                                }
+                              }}
+                              autoPlay
+                              playsInline
+                              muted
+                              className="w-full h-full object-cover select-none"
+                            />
+                          ) : fallbackImg ? (
+                            <img
+                              ref={(el) => {
+                                if (el) imgFallbackEstudiantesRef.current[claveDom] = el;
+                                else delete imgFallbackEstudiantesRef.current[claveDom];
+                              }}
+                              src={fallbackImg}
+                              alt={est.nombre}
+                              className="w-full h-full object-cover select-none"
+                            />
+                          ) : (
+                            <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center text-center p-2 text-slate-500 gap-1">
+                              <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-white text-sm shadow-sm">
+                                {inicialesEst}
+                              </div>
+                              <span className="text-[11px] font-bold text-slate-800 truncate max-w-[140px]">
+                                {est.nombre}
+                              </span>
+                              <span className="text-[9px] text-slate-500 flex items-center gap-1">
+                                <VideoOff size={10} />
+                                <span>Cámara apagada</span>
+                              </span>
+                            </div>
+                          )}
 
-                  {/* Barra inferior FUERA del video (solo estudiante, visible en escritorio dentro de la tarjeta) */}
-                  {rol === "estudiante" && (
-                    <div className="hidden md:flex px-2.5 py-2 bg-white border-t border-slate-100 flex-col gap-1.5">
-                      <div className="flex items-center justify-between gap-2 text-[10px]">
-                        <span className="text-slate-500 font-medium truncate">
-                          {iaPrediccionInfo?.motivo || "Detección facial activa"}
-                        </span>
-                        {modeloCargado && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              modeloIaRef.current?.resetCalibration?.();
-                            }}
-                            title="Recalibrar postura y rostro neutro"
-                            className="shrink-0 text-[9px] text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 font-semibold px-2 py-0.5 rounded-full border border-emerald-200 cursor-pointer transition-colors"
-                          >
-                            Recalibrar
-                          </button>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {[
-                          { id: "Atento", label: "Atento", emoji: "🎯" },
-                          { id: "Distraído", label: "Distraído", emoji: "📱" },
-                          { id: "Triste", label: "Triste", emoji: "😢" },
-                          { id: "Alegre", label: "Alegre", emoji: "😊" }
-                        ].map((st) => (
-                          <button
-                            key={st.id}
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              cambiarEstadoManual(st.id);
-                            }}
-                            className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
-                              emocionActual === st.id
-                                ? "bg-slate-900 text-white border-slate-900 shadow-xs"
-                                : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900"
-                            }`}
-                            title={`Marcar estado: ${st.label}`}
-                          >
-                            <span>{st.emoji}</span>
-                            <span className="truncate">{st.label}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                          <span className={`absolute top-1.5 right-1.5 z-10 badge-pill text-[9px] font-bold border shadow-sm backdrop-blur-md ${st.badge}`}>
+                            {st.emoji} {esUnico ? `${st.nombre} • ` : ""}{est.atencion}%
+                          </span>
+
+                          <div className="absolute inset-x-0 bottom-0 z-10 px-2 py-1 bg-gradient-to-t from-black/70 via-black/30 to-transparent flex items-center justify-between pointer-events-none">
+                            <span className="text-[10.5px] font-semibold text-white truncate max-w-[82%] drop-shadow-xs">
+                              {est.nombre}
+                            </span>
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 </div>
 
                 {/* Barra compacta de estado emocional en móvil (ancho completo, sin aplastar la cámara) */}
@@ -3835,12 +4054,12 @@ export default function AulaVirtual({
             </div>
           )}
 
-          {/* MODO 2: GALERÍA CUADRÍCULA (DUAL CAMERAS BIG TILES) */}
+          {/* MODO 2: GALERÍA CUADRÍCULA MULTI-CÁMARA (4, 6+ PERSONAS EN VIVO) */}
           {modoDiseno === "cuadricula" && (
-            <div className="flex-1 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 min-h-0 overflow-y-auto p-1">
+            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4 min-h-0 overflow-y-auto p-1 content-start">
               
               {/* Tile 1: Docente Principal (Cámara Grande) */}
-              <div className="rounded-2xl bg-white border-2 border-emerald-500/70 p-4 relative overflow-hidden shadow-sm flex flex-col justify-between min-h-[280px]">
+              <div className="rounded-2xl bg-white border-2 border-emerald-500/70 p-3 sm:p-4 relative overflow-hidden shadow-sm flex flex-col justify-between aspect-[4/3] min-h-[220px]">
                 {camaraDocenteActiva ? (
                   rol === "docente" && streamLocal ? (
                     <video
@@ -3856,42 +4075,43 @@ export default function AulaVirtual({
                         <Camera size={26} className="animate-pulse" />
                       </div>
                       <span className="text-sm font-bold text-white mb-1">Cámara Web del Docente</span>
-                      <p className="text-xs text-slate-400 max-w-[220px] mb-3">
-                        Haz clic para conectar y emitir tu webcam real a los alumnos
-                      </p>
                       <button
                         onClick={() => iniciarCamara()}
-                        className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-xs flex items-center gap-2 shadow-md shadow-emerald-500/25 cursor-pointer active:scale-95 transition-all"
+                        className="mt-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-xs flex items-center gap-2 shadow-md cursor-pointer"
                       >
                         <Camera size={14} />
-                        <span>Encender Cámara Web</span>
+                        <span>Encender Cámara</span>
                       </button>
                     </div>
                   ) : (
                     <div className="absolute inset-0 relative overflow-hidden bg-slate-950 flex items-center justify-center">
-                      {streamVideoDocente ? (
-                        <>
-                          <img
-                            src={streamVideoDocente}
-                            alt={nombreDocente}
-                            className="w-full h-full object-cover select-none"
-                          />
-                          <div className="absolute top-2.5 left-2.5 z-20 bg-rose-600/95 text-white font-mono font-bold text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md border border-white/20">
-                            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
-                            <span>EN DIRECTO</span>
-                          </div>
-                        </>
+                      {remoteDocenteStream && remoteDocenteStream.getVideoTracks().some((t) => t.readyState === "live") ? (
+                        <video
+                          ref={(node) => {
+                            if (node && node.srcObject !== remoteDocenteStream) {
+                              node.srcObject = remoteDocenteStream;
+                              node.muted = true;
+                              node.play().catch(() => {});
+                            }
+                          }}
+                          autoPlay
+                          playsInline
+                          muted
+                          className="w-full h-full object-cover select-none"
+                        />
+                      ) : streamVideoDocente ? (
+                        <img
+                          ref={imgFallbackDocenteRef}
+                          src={streamVideoDocente}
+                          alt={nombreDocente}
+                          className="w-full h-full object-cover select-none"
+                        />
                       ) : (
                         <div className="w-full h-full bg-gradient-to-br from-slate-950 via-slate-900 to-emerald-950/80 flex flex-col items-center justify-center p-4 text-center select-none">
-                          <div className="w-16 h-16 rounded-2xl bg-emerald-500/15 border-2 border-emerald-500/40 text-emerald-400 flex items-center justify-center font-black text-xl mb-2 shadow-lg shadow-emerald-500/10 relative">
+                          <div className="w-16 h-16 rounded-2xl bg-emerald-500/15 border-2 border-emerald-500/40 text-emerald-400 flex items-center justify-center font-black text-xl mb-2">
                             <span>{nombreDocente ? nombreDocente.substring(0, 2).toUpperCase() : "VH"}</span>
-                            <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-emerald-400 border-2 border-slate-900 animate-pulse" />
                           </div>
-                          <span className="text-xs font-bold text-white mb-0.5">{nombreDocente}</span>
-                          <span className="text-[10px] text-emerald-400 font-mono flex items-center gap-1 bg-emerald-950/60 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                            Cátedra en Vivo
-                          </span>
+                          <span className="text-xs font-bold text-white">{nombreDocente}</span>
                         </div>
                       )}
                       <div className="absolute inset-0 bg-gradient-to-t from-slate-900/60 via-transparent to-transparent pointer-events-none" />
@@ -3905,25 +4125,22 @@ export default function AulaVirtual({
                 )}
 
                 <div className="relative z-10 flex justify-between items-center text-xs">
-                  <span className="badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">
+                  <span className="badge-pill bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono text-[10px]">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    DOCENTE TITULAR
-                  </span>
-                  <span className="bg-white/95 backdrop-blur-md text-emerald-800 px-2 py-0.5 rounded-lg border border-slate-200 text-xs font-mono flex items-center gap-1 shadow-xs font-bold">
-                    <Volume2 size={13} className="text-emerald-600" /> Hablando
+                    DOCENTE
                   </span>
                 </div>
 
-                <div className="relative z-10 flex justify-between items-center bg-white/95 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs">
-                  <span className="font-bold text-slate-900 text-sm">{nombreDocente}</span>
-                  <span className="text-xs font-mono text-emerald-700 font-bold">Moderador</span>
+                <div className="relative z-10 flex justify-between items-center bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs">
+                  <span className="font-bold text-slate-900 text-xs sm:text-sm truncate">{nombreDocente}</span>
+                  <span className="text-[10px] font-mono text-emerald-700 font-bold shrink-0">Moderador</span>
                 </div>
               </div>
 
-              {/* Tile 2: Estudiante Activo (Tu Cámara con Biometría en Vivo) */}
-              <div className="rounded-2xl bg-white border-2 border-indigo-400 p-4 relative overflow-hidden shadow-sm flex flex-col justify-between min-h-[280px]">
-                {rol === "estudiante" ? (
-                  camaraActiva ? (
+              {/* Tile 2 (solo cuando el usuario es Estudiante): Tu propia cámara en vivo */}
+              {rol === "estudiante" && (
+                <div className="rounded-2xl bg-white border-2 border-indigo-400 p-3 sm:p-4 relative overflow-hidden shadow-sm flex flex-col justify-between aspect-[4/3] min-h-[220px]">
+                  {camaraActiva ? (
                     estadoCamara === "activa" && streamLocal ? (
                       <video
                         ref={setVideoRef}
@@ -3934,10 +4151,10 @@ export default function AulaVirtual({
                       />
                     ) : (
                       <div className="absolute inset-0 bg-gradient-to-tr from-slate-50 via-indigo-50/50 to-slate-100 flex flex-col items-center justify-center p-4">
-                        <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-2xl text-white shadow-md mb-3">
+                        <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-xl text-white shadow-md mb-2">
                           {usuario?.nombre ? usuario.nombre.substring(0, 2).toUpperCase() : "ES"}
                         </div>
-                        <span className="text-sm font-bold text-slate-900">{nombreEstudianteActivo}</span>
+                        <span className="text-xs font-bold text-slate-900">{nombreEstudianteActivo}</span>
                       </div>
                     )
                   ) : (
@@ -3945,137 +4162,92 @@ export default function AulaVirtual({
                       <VideoOff size={32} className="mb-2 text-slate-400" />
                       <span>Tu cámara está apagada</span>
                     </div>
-                  )
-                ) : (() => {
-                  const streamEstudiante =
-                    (alumnoMuestra && (streamVideoEstudiantes[String(alumnoMuestra.id)] || streamVideoEstudiantes[alumnoMuestra.nombre])) ||
-                    streamVideoEstudiantes["_ultimo"] ||
-                    null;
+                  )}
 
-                  if (streamEstudiante) {
-                    return (
-                      <div className="absolute inset-0 bg-slate-950 relative overflow-hidden flex items-center justify-center">
-                        <img
-                          src={streamEstudiante}
-                          alt={alumnoMuestra?.nombre || "Estudiante en Vivo"}
-                          className="w-full h-full object-cover select-none"
-                        />
-                        <div className="absolute top-2.5 left-2.5 z-20 bg-indigo-600/95 text-white font-mono font-bold text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md border border-white/20">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                          <span>ALUMNO EN VIVO</span>
-                        </div>
-                        <div className="absolute inset-0 bg-gradient-to-t from-slate-900/60 via-transparent to-transparent pointer-events-none" />
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div className="absolute inset-0 bg-slate-100 flex flex-col items-center justify-center p-4 text-slate-500 gap-1.5">
-                      <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-indigo-600 to-blue-600 flex items-center justify-center font-black text-2xl text-white shadow-md mb-1">
-                        {inicialesEstudianteMuestra}
-                      </div>
-                      <span className="text-sm font-bold text-slate-900">
-                        {alumnoMuestra?.nombre || "Esperando estudiantes..."}
-                      </span>
-                      <span className="text-xs text-slate-500 flex items-center gap-1.5 font-medium">
-                        <VideoOff size={14} className="text-slate-400" />
-                        <span>{alumnoMuestra ? "Cámara del alumno apagada" : "Esperando alumnos en sala"}</span>
-                      </span>
-                    </div>
-                  );
-                })()}
-
-                <div className="relative z-10 flex justify-between items-center text-xs">
-                  <span className="badge-pill bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono">
-                    {rol === "docente" ? "ALUMNO EN VIVO (MUESTRA)" : "TU FEED (ESTUDIANTE)"}
-                  </span>
-                  {(() => {
-                    const st = obtenerDatosEstado(rol === "docente" ? (alumnoMuestra?.emocion || "Atento") : emocionActual);
-                    return (
-                      <span className={`badge-pill text-xs font-bold border ${st.badge}`}>
-                        {st.emoji} {st.nombre} • {rol === "docente" ? (alumnoMuestra?.atencion || 95) : scoreAtencion}%
-                      </span>
-                    );
-                  })()}
-                </div>
-
-                <div className="relative z-10 flex flex-col gap-1.5">
-                  <div className="flex justify-between items-center bg-white/95 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs">
-                    <span className="font-bold text-slate-900 text-sm">
-                      {rol === "docente" ? (alumnoMuestra?.nombre || "Esperando estudiantes...") : nombreEstudianteActivo}
+                  <div className="relative z-10 flex justify-between items-center text-xs">
+                    <span className="badge-pill bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[10px]">
+                      TÚ (ESTUDIANTE)
                     </span>
                     {(() => {
-                      const st = obtenerDatosEstado(rol === "docente" ? (alumnoMuestra?.emocion || "Atento") : emocionActual);
+                      const st = obtenerDatosEstado(emocionActual);
                       return (
-                        <span className={`text-xs font-bold flex items-center gap-1.5 ${st.colorTexto}`}>
-                          <span className={`w-2 h-2 rounded-full ${st.dot} animate-pulse`} />
-                          {st.emoji} {st.nombre}
+                        <span className={`badge-pill text-[10px] font-bold border ${st.badge}`}>
+                          {st.emoji} {st.nombre} • {scoreAtencion}%
                         </span>
                       );
                     })()}
                   </div>
 
-                  {rol === "estudiante" && (
-                    <div className="bg-white/95 backdrop-blur-md p-1.5 rounded-xl border border-slate-200 shadow-xs grid grid-cols-4 gap-1">
-                      {[
-                        { id: "Atento", label: "Atento", emoji: "🎯" },
-                        { id: "Distraído", label: "Distraído", emoji: "📱" },
-                        { id: "Triste", label: "Triste", emoji: "😢" },
-                        { id: "Alegre", label: "Alegre", emoji: "😊" }
-                      ].map((st) => (
-                        <button
-                          key={st.id}
-                          type="button"
-                          onClick={() => cambiarEstadoManual(st.id)}
-                          className={`py-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
-                            emocionActual === st.id
-                              ? "bg-slate-900 text-white border-slate-900 shadow-xs font-black"
-                              : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                          }`}
-                        >
-                          <span>{st.emoji}</span>
-                          <span>{st.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  <div className="relative z-10 flex justify-between items-center bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs">
+                    <span className="font-bold text-slate-900 text-xs sm:text-sm truncate">{nombreEstudianteActivo} (Tú)</span>
+                  </div>
                 </div>
-              </div>
+              )}
 
-              {/* Tiles de otros alumnos conectados */}
-              {listaEstudiantesActivos.map((est, i) => {
-                const st = obtenerDatosEstado(est.emocion);
+              {/* Tiles en vivo de TODOS los estudiantes remotos conectados (3, 4, 5, 6+ personas simultáneamente) */}
+              {estudiantesRemotosVisibles.map((est, i) => {
+                const { webrtcStream, fallbackImg, claveDom } = obtenerFeedEstudiante(est);
+                const st = obtenerDatosEstado(est.emocion || "Atento");
                 const nombreEst = est.nombre || "Estudiante";
-                const iniciales = (nombreEst.split(" ").filter(Boolean).map((n) => n[0]).slice(0, 2).join("") || "ES");
+                const iniciales = (nombreEst.split(" ").filter(Boolean).map((n) => n[0]).slice(0, 2).join("") || "ES").toUpperCase();
                 return (
                   <div
-                    key={est.id || i}
-                    className="rounded-2xl bg-white border border-slate-200 p-4 relative overflow-hidden shadow-xs flex flex-col justify-between min-h-[280px] hover:border-emerald-400 transition-colors"
+                    key={claveDom || i}
+                    className="rounded-2xl bg-slate-950 border-2 border-indigo-300/80 hover:border-emerald-400 p-3 sm:p-4 relative overflow-hidden shadow-sm flex flex-col justify-between aspect-[4/3] min-h-[220px] transition-colors"
                   >
-                    <div className="absolute inset-0 bg-gradient-to-br from-slate-50 to-slate-100 flex flex-col items-center justify-center">
-                      <div className="w-16 h-16 rounded-2xl bg-white text-emerald-700 border border-emerald-200 flex items-center justify-center font-bold text-lg mb-2 shadow-xs">
-                        {iniciales}
+                    {webrtcStream ? (
+                      <video
+                        ref={(node) => {
+                          if (node && node.srcObject !== webrtcStream) {
+                            node.srcObject = webrtcStream;
+                            node.muted = true;
+                            node.play().catch(() => {});
+                          }
+                        }}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="absolute inset-0 w-full h-full object-cover select-none"
+                      />
+                    ) : fallbackImg ? (
+                      <img
+                        ref={(el) => {
+                          if (el) imgFallbackEstudiantesRef.current[claveDom] = el;
+                          else delete imgFallbackEstudiantesRef.current[claveDom];
+                        }}
+                        src={fallbackImg}
+                        alt={nombreEst}
+                        className="absolute inset-0 w-full h-full object-cover select-none"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 bg-gradient-to-br from-slate-50 to-slate-100 flex flex-col items-center justify-center p-4 text-center">
+                        <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-600 text-white flex items-center justify-center font-black text-lg mb-2 shadow-sm">
+                          {iniciales}
+                        </div>
+                        <span className="text-xs font-bold text-slate-900">{nombreEst}</span>
+                        <span className="text-[10px] text-slate-500 flex items-center gap-1 mt-1">
+                          <VideoOff size={12} className="text-slate-400" />
+                          <span>Cámara apagada</span>
+                        </span>
                       </div>
-                      <span className="text-xs font-bold text-slate-900">{nombreEst}</span>
-                      <span className="text-[11px] text-slate-500 font-mono mt-0.5">{est.softwareActivo || "Revit 2026"}</span>
-                      <span className={`badge-pill mt-2 text-[10px] font-bold border ${st.badge}`}>
+                    )}
+
+                    <div className="relative z-10 flex justify-between items-center text-xs">
+                      <span className="text-[10px] font-mono text-slate-700 bg-white/95 px-2 py-0.5 rounded-lg border border-slate-200 shadow-xs">
+                        {webrtcStream || fallbackImg ? "En vivo" : "Conectado"}
+                      </span>
+                      <span className={`badge-pill text-[10px] font-bold border shadow-xs ${st.badge}`}>
                         {st.emoji} {st.nombre} • {est.atencion}%
                       </span>
                     </div>
 
-                  <div className="relative z-10 flex justify-between items-center text-xs">
-                    <span className="text-[10px] font-mono text-slate-700 bg-white/95 px-2 py-0.5 rounded-lg border border-slate-200 shadow-xs">
-                      Cámara Activa
-                    </span>
+                    <div className="relative z-10 flex justify-between items-center bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs">
+                      <span className="font-bold text-slate-900 text-xs truncate">{nombreEst}</span>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0">{est.tiempoConexion || "En vivo"}</span>
+                    </div>
                   </div>
-
-                  <div className="relative z-10 flex justify-between items-center bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs">
-                    <span className="font-bold text-slate-900 text-xs truncate">{nombreEst}</span>
-                    <span className="text-[10px] font-mono text-slate-500">{est.tiempoConexion || "1m"}</span>
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
 
             </div>
           )}
