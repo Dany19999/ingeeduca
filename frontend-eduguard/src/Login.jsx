@@ -46,16 +46,22 @@ export default function Login({ onLoginSuccess }) {
     }, 2500);
 
     const precalentar = async () => {
-      try {
+      for (let intento = 0; intento < 2; intento++) {
+        if (!activo) return;
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 35000);
-        const res = await fetch(`${API_URL}/`, { method: "GET", signal: ctrl.signal });
-        clearTimeout(t);
-        if (activo && res.ok) {
-          setEstadoServidor("listo");
+        const t = setTimeout(() => ctrl.abort(), 55000);
+        try {
+          const res = await fetch(`${API_URL}/`, { method: "GET", signal: ctrl.signal });
+          clearTimeout(t);
+          if (activo && res.ok) {
+            setEstadoServidor("listo");
+            return;
+          }
+        } catch {
+          clearTimeout(t);
+          if (activo) setEstadoServidor("despertando");
         }
-      } catch {
-        if (activo) setEstadoServidor("despertando");
+        await new Promise((r) => setTimeout(r, 1500));
       }
     };
 
@@ -74,11 +80,11 @@ export default function Login({ onLoginSuccess }) {
     };
   }, []);
 
-  // Fetch autenticado con timeout seguro y 1 reintento automático ante arranque en frío (502/503/504)
+  // Fetch autenticado con timeout amplio para Render gratuito (cold start ~50s) y reintento automático
   const fetchAuthConReintento = async (url, payload) => {
     for (let intento = 0; intento < 2; intento++) {
       const ctrl = new AbortController();
-      const timeoutId = setTimeout(() => ctrl.abort(), 28000);
+      const timeoutId = setTimeout(() => ctrl.abort(), 40000);
       try {
         const res = await fetch(url, {
           method: "POST",
@@ -88,16 +94,16 @@ export default function Login({ onLoginSuccess }) {
         });
         clearTimeout(timeoutId);
         if ((res.status === 502 || res.status === 503 || res.status === 504) && intento === 0) {
-          setTextoCargando("Despertando servidor, reintentando...");
-          await new Promise((r) => setTimeout(r, 1500));
+          setTextoCargando("Servidor despertando, reintentando...");
+          await new Promise((r) => setTimeout(r, 2000));
           continue;
         }
         return res;
       } catch (err) {
         clearTimeout(timeoutId);
-        if (intento === 0 && err.name !== "AbortError") {
-          setTextoCargando("Reconectando con el servidor...");
-          await new Promise((r) => setTimeout(r, 1200));
+        if (intento === 0) {
+          setTextoCargando("El servidor sigue iniciando, reintentando automáticamente...");
+          await new Promise((r) => setTimeout(r, 1500));
           continue;
         }
         throw err;

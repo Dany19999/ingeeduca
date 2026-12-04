@@ -90,8 +90,13 @@ def _cargar_env_local():
 
 _cargar_env_local()
 
-# Creación e inicialización única de tablas y semillas en PostgreSQL al iniciar el backend
-inicializar_base_datos()
+# Inicialización de tablas/semillas en startup sin bloquear la apertura del puerto HTTP en Render
+@app.on_event("startup")
+async def _startup_db_init():
+    try:
+        await asyncio.to_thread(inicializar_base_datos)
+    except Exception as err_init:
+        print(f"[Startup DB Init]: {err_init}")
 
 # Clave API oficial de Google AI Studio y Modelos vigentes con failover seguro
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -805,7 +810,7 @@ class SalaManager:
             if exclude is not None and ws is exclude:
                 continue
             try:
-                await ws.send_json(message)
+                await asyncio.wait_for(ws.send_json(message), timeout=2.5)
             except Exception:
                 dead.append(ws)
         for ws in dead:

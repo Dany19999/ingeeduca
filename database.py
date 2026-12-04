@@ -60,7 +60,7 @@ DEFAULT_POSTGRES_URL = "postgresql://postgres:dany2005@localhost:5432/eduguard_t
 DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_POSTGRES_URL)
 
 # Asegurar compatibilidad de driver si viene con postgres:// (Render) o con sqlite
-# Soporta tanto psycopg (v3) como psycopg2
+# Soporta tanto psycopg2 como psycopg (v3) en Python 3.11–3.14
 if DATABASE_URL:
     if DATABASE_URL.startswith("postgres://"):
         DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
@@ -68,6 +68,12 @@ if DATABASE_URL:
         DATABASE_URL = DEFAULT_POSTGRES_URL
 else:
     DATABASE_URL = DEFAULT_POSTGRES_URL
+
+if DATABASE_URL.startswith("postgresql://"):
+    try:
+        import psycopg2  # noqa: F401
+    except ImportError:
+        DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 engine = create_engine(
     DATABASE_URL,
@@ -154,19 +160,19 @@ def inicializar_base_datos():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
+        # Vía rápida: si las semillas principales ya existen, salir de inmediato sin locks ALTER TABLE
+        total_usuarios = db.query(Usuario.id).limit(2).count()
+        total_clases = db.query(Clase.id).limit(2).count()
+        if total_usuarios >= 2 and total_clases >= 2:
+            print("[PostgreSQL]: Base de datos lista (arranque rápido).")
+            return
+
         # Migración segura e idempotente para asegurar columna room_id en consultas_chat existentes
         try:
             db.execute(text("ALTER TABLE consultas_chat ADD COLUMN IF NOT EXISTS room_id VARCHAR(100) DEFAULT 'general'"))
             db.commit()
         except Exception:
             db.rollback()
-
-        # Vía rápida: si las semillas principales ya existen, evitar consultas extra en arranque en frío
-        total_usuarios = db.query(Usuario.id).limit(2).count()
-        total_clases = db.query(Clase.id).limit(2).count()
-        if total_usuarios >= 2 and total_clases >= 2:
-            print("[PostgreSQL]: Base de datos lista (arranque rápido).")
-            return
         # 1. Semilla Docente
         docente = db.query(Usuario).filter(Usuario.email == "docente@ingeeduca.edu.pe").first()
         if not docente:
