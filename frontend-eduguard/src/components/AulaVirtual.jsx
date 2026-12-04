@@ -55,13 +55,14 @@ export default function AulaVirtual({
   clase,
   usuario,
   onSalir,
-  estudiantesConectados = [],
+  estudiantesConectados: _estudiantesConectados = [],
   onEmitirMetrica
 }) {
   const aulaId = clase?.id ? (String(clase.id).startsWith("aula-") ? String(clase.id) : `aula-${clase.id}`) : "aula-1";
 
   // Participantes sincronizados en sala en tiempo real y transmisión de fotogramas
   const [participantesEnSala, setParticipantesEnSala] = useState([]);
+  const [presenciaSincronizada, setPresenciaSincronizada] = useState(false);
   const [pantallaFrame, setPantallaFrame] = useState(null);
   const wsRef = useRef(null);
   const frameIntervalRef = useRef(null);
@@ -75,9 +76,9 @@ export default function AulaVirtual({
   const timerStreamDocenteRef = useRef(null);
   const timerStreamEstudianteRef = useRef(null);
 
-  // Participantes sincronizados reales de la clase
+  // Participantes sincronizados reales de la clase (sin resucitar alumnos desconectados de BD estática)
   const listaAlumnosEnSala = participantesEnSala.filter((p) => p.rol === "estudiante");
-  const listaEstudiantesActivos = listaAlumnosEnSala.length > 0 ? listaAlumnosEnSala : estudiantesConectados;
+  const listaEstudiantesActivos = listaAlumnosEnSala;
   const alumnoMuestra = rol === "docente" ? (listaEstudiantesActivos[0] || null) : null;
   const inicialesEstudianteMuestra = alumnoMuestra?.nombre
     ? alumnoMuestra.nombre.split(" ").filter(Boolean).map((n) => n[0]).slice(0, 2).join("").toUpperCase()
@@ -899,6 +900,77 @@ export default function AulaVirtual({
       softwareActivo: clase?.software || "Autodesk Revit 2026"
     };
 
+    // Aplica lista viva de participantes y purga al instante cualquier stream/video de alumnos que ya salieron
+    const aplicarParticipantesEnSala = (listaNueva) => {
+      if (desmontado || !Array.isArray(listaNueva)) return;
+      setPresenciaSincronizada(true);
+      setParticipantesEnSala(listaNueva);
+
+      const alumnosVivos = listaNueva.filter((p) => p && p.rol === "estudiante");
+      const idsVivos = new Set(
+        alumnosVivos
+          .map((p) => (p.id != null ? String(p.id).trim() : ""))
+          .filter(Boolean)
+      );
+      const nombresVivos = new Set(
+        alumnosVivos
+          .map((p) => String(p.nombre || "").trim().toLowerCase())
+          .filter(Boolean)
+      );
+      const estaVivo = (idVal, nomVal) => {
+        const idS = idVal != null ? String(idVal).trim() : "";
+        const nomL = String(nomVal || "").trim().toLowerCase();
+        if (idS && idsVivos.has(idS)) return true;
+        if (nomL && nombresVivos.has(nomL)) return true;
+        return false;
+      };
+
+      const peersMuertos = [];
+      setRemoteEstudiantesStreams((prev) => {
+        let cambio = false;
+        const next = { ...prev };
+        for (const [peerKey, item] of Object.entries(prev)) {
+          if (!estaVivo(item?.userId, item?.nombre)) {
+            peersMuertos.push({ peerId: peerKey, userId: item?.userId, nombre: item?.nombre });
+            delete next[peerKey];
+            cambio = true;
+          }
+        }
+        return cambio ? next : prev;
+      });
+
+      if (peersMuertos.length > 0) {
+        peersMuertos.forEach((pm) => {
+          webrtcRef.current?.removePeerByIdentity?.(pm.userId, pm.nombre, pm.peerId);
+        });
+        setRemoteAudioStreams((prev) => {
+          let cambio = false;
+          const next = { ...prev };
+          peersMuertos.forEach((pm) => {
+            if (next[pm.peerId]) {
+              delete next[pm.peerId];
+              cambio = true;
+            }
+          });
+          return cambio ? next : prev;
+        });
+      }
+
+      setStreamVideoEstudiantes((prev) => {
+        let cambio = false;
+        const next = { ...prev };
+        for (const k of Object.keys(prev)) {
+          if (!estaVivo(k, k)) {
+            delete next[k];
+            delete ultimoTsEstudiantesRef.current[k];
+            delete estudianteFramesActivosRef.current[k];
+            cambio = true;
+          }
+        }
+        return cambio ? next : prev;
+      });
+    };
+
     const sincronizarPorHTTP = async () => {
       if (desmontado) return;
       try {
@@ -915,7 +987,7 @@ export default function AulaVirtual({
         if (resPresencia.ok) {
           const estado = await resPresencia.json();
           if (estado?.participantes && !desmontado) {
-            setParticipantesEnSala(estado.participantes);
+            aplicarParticipantesEnSala(estado.participantes);
           }
           // Respaldo HTTP de intervenciones recientes del docente (si el WebSocket reconectó brevemente)
           if (rol === "estudiante" && Array.isArray(estado?.intervenciones) && !desmontado) {
@@ -978,24 +1050,22 @@ export default function AulaVirtual({
     // Watchdog anti-congelamiento multi-participante: limpia frames obsoletos por estudiante y docente
     const staleStreamTimer = setInterval(() => {
       const ahora = Date.now();
-      if (!webrtcConectadoRef.current) {
-        const expirados = [];
-        for (const [clave, ts] of Object.entries(ultimoTsEstudiantesRef.current)) {
-          if (ts > 0 && ahora - ts > 3200) {
-            expirados.push(clave);
-          }
+      const expirados = [];
+      for (const [clave, ts] of Object.entries(ultimoTsEstudiantesRef.current)) {
+        if (ts > 0 && ahora - ts > 3200) {
+          expirados.push(clave);
         }
-        if (expirados.length > 0) {
-          expirados.forEach((clave) => {
-            delete ultimoTsEstudiantesRef.current[clave];
-            delete estudianteFramesActivosRef.current[clave];
-          });
-          setStreamVideoEstudiantes((prev) => {
-            const next = { ...prev };
-            expirados.forEach((k) => { delete next[k]; });
-            return next;
-          });
-        }
+      }
+      if (expirados.length > 0) {
+        expirados.forEach((clave) => {
+          delete ultimoTsEstudiantesRef.current[clave];
+          delete estudianteFramesActivosRef.current[clave];
+        });
+        setStreamVideoEstudiantes((prev) => {
+          const next = { ...prev };
+          expirados.forEach((k) => { delete next[k]; });
+          return next;
+        });
       }
       if (rol === "estudiante") {
         if (!webrtcConectadoRef.current && ultimoTsVideoDocenteRef.current > 0 && ahora - ultimoTsVideoDocenteRef.current > 2400) {
@@ -1062,10 +1132,27 @@ export default function AulaVirtual({
         });
         if (meta?.rol === "docente" && rol === "estudiante") {
           setRemoteDocenteStream(null);
+          setStreamVideoDocente(null);
+          setCamaraDocenteActiva(false);
         } else if (meta?.rol !== "docente") {
+          const claves = [remoteId, meta?.userId ? String(meta.userId) : "", meta?.nombre || ""].filter(Boolean);
+          claves.forEach((cl) => {
+            delete ultimoTsEstudiantesRef.current[cl];
+            delete estudianteFramesActivosRef.current[cl];
+          });
           setRemoteEstudiantesStreams((prev) => {
             const next = { ...prev };
             delete next[remoteId];
+            return next;
+          });
+          setCamarasEstudiantesActivas((prev) => {
+            const next = { ...prev };
+            claves.forEach((cl) => { next[cl] = false; });
+            return next;
+          });
+          setStreamVideoEstudiantes((prev) => {
+            const next = { ...prev };
+            claves.forEach((cl) => { delete next[cl]; });
             return next;
           });
         }
@@ -1136,7 +1223,7 @@ export default function AulaVirtual({
           if (mensaje.tipo === "pong") return;
           if (mensaje.tipo === "estado_inicial") {
             if (mensaje.estado?.participantes) {
-              setParticipantesEnSala(mensaje.estado.participantes);
+              aplicarParticipantesEnSala(mensaje.estado.participantes);
             }
             if (mensaje.estado?.mensajes && Array.isArray(mensaje.estado.mensajes)) {
               setMensajesChat((prev) => {
@@ -1162,12 +1249,13 @@ export default function AulaVirtual({
             }
           } else if (mensaje.tipo === "presencia_actualizada") {
             if (mensaje.participantes) {
-              setParticipantesEnSala(mensaje.participantes);
+              aplicarParticipantesEnSala(mensaje.participantes);
             }
           } else if (mensaje.tipo === "ESTUDIANTE_SALIO") {
             const estIdSalio = mensaje.estudiante_id != null ? String(mensaje.estudiante_id).trim() : "";
             const estNomSalio = String(mensaje.estudiante_nombre || "").trim();
             const estNomLower = estNomSalio.toLowerCase();
+            setPresenciaSincronizada(true);
             setParticipantesEnSala((prev) =>
               prev.filter((p) => {
                 const pid = p?.id != null ? String(p.id).trim() : "";
@@ -1177,12 +1265,15 @@ export default function AulaVirtual({
                 return true;
               })
             );
+            // Cerrar RTCPeerConnection inmediatamente para eliminar cualquier imagen congelada
+            webrtcRef.current?.removePeerByIdentity?.(estIdSalio, estNomSalio);
             // Limpiar cualquier stream o fotograma del estudiante saliente para evitar perfiles fantasma
             const clavesLimpiar = [estIdSalio, estNomSalio].filter(Boolean);
             clavesLimpiar.forEach((cl) => {
               delete ultimoTsEstudiantesRef.current[cl];
               delete estudianteFramesActivosRef.current[cl];
             });
+            const peerIdsRemovidos = [];
             setRemoteEstudiantesStreams((prev) => {
               let cambio = false;
               const next = { ...prev };
@@ -1190,12 +1281,20 @@ export default function AulaVirtual({
                 const mId = item?.userId != null ? String(item.userId).trim() : "";
                 const mNom = String(item?.nombre || "").trim().toLowerCase();
                 if ((estIdSalio && (k === estIdSalio || mId === estIdSalio)) || (estNomLower && mNom === estNomLower)) {
+                  peerIdsRemovidos.push(k);
                   delete next[k];
                   cambio = true;
                 }
               }
               return cambio ? next : prev;
             });
+            if (peerIdsRemovidos.length > 0) {
+              setRemoteAudioStreams((prev) => {
+                const next = { ...prev };
+                peerIdsRemovidos.forEach((pid) => { delete next[pid]; });
+                return next;
+              });
+            }
             setCamarasEstudiantesActivas((prev) => {
               const next = { ...prev };
               clavesLimpiar.forEach((cl) => { next[cl] = false; });
@@ -1262,6 +1361,22 @@ export default function AulaVirtual({
             mensaje.tipo === "webrtc_leave"
           ) {
             webrtcRef.current?.handleSignal(mensaje);
+            if (mensaje.tipo === "webrtc_leave" && mensaje.sender_role !== "docente") {
+              const leaveId = mensaje.sender_user_id != null ? String(mensaje.sender_user_id).trim() : "";
+              const leaveNom = String(mensaje.sender_name || "").trim().toLowerCase();
+              if (leaveId || leaveNom) {
+                setPresenciaSincronizada(true);
+                setParticipantesEnSala((prev) =>
+                  prev.filter((p) => {
+                    const pid = p?.id != null ? String(p.id).trim() : "";
+                    const pnom = String(p?.nombre || "").trim().toLowerCase();
+                    if (leaveId && pid && pid === leaveId) return false;
+                    if (leaveNom && pnom && pnom === leaveNom) return false;
+                    return true;
+                  })
+                );
+              }
+            }
           } else if (mensaje.tipo === "STREAM_AUDIO_PCM") {
             // Reproducir voz de respaldo solo si WebRTC P2P no está conectado y altavoz está activo
             if (
@@ -1524,6 +1639,10 @@ export default function AulaVirtual({
       salidaEmitidaRef.current = ahoraSal;
 
       try {
+        webrtcRef.current?.destroy?.();
+      } catch {}
+
+      try {
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           if (rol === "estudiante") {
             wsRef.current.send(JSON.stringify({
@@ -1569,6 +1688,10 @@ export default function AulaVirtual({
             keepalive: true
           }).catch(() => {});
         }
+      } catch {}
+
+      try {
+        webrtcRef.current?.destroy?.();
       } catch {}
 
       try {
@@ -2976,7 +3099,9 @@ export default function AulaVirtual({
       );
       if (existente) {
         existente.peerId = peer.peerId;
-      } else {
+      } else if (!presenciaSincronizada) {
+        // Solo agregar por WebRTC si aún no llega el primer snapshot de presencia del servidor;
+        // una vez sincronizada la sala, nunca revivir tarjetas fantasma de alumnos que ya salieron.
         const clave = peer.userId ? `id_${peer.userId}` : `peer_${peer.peerId}`;
         mapa.set(clave, {
           id: peer.userId || null,

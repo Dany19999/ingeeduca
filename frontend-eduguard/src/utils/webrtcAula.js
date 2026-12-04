@@ -116,7 +116,8 @@ export class WebRTCAulaManager {
       nombre: remoteName || "Participante",
       userId: remoteUserId || "",
       stream: new MediaStream(),
-      connected: false
+      connected: false,
+      disconnectTimer: null
     };
     this.peers.set(remoteId, entry);
 
@@ -153,6 +154,19 @@ export class WebRTCAulaManager {
           entry.stream.addTrack(event.track);
         }
       }
+
+      if (event.track) {
+        event.track.onended = () => {
+          if (this.destroyed) return;
+          const sigueVivo = entry.stream
+            ?.getTracks()
+            .some((t) => t.readyState === "live");
+          if (!sigueVivo) {
+            this._removePeer(remoteId);
+          }
+        };
+      }
+
       if (typeof this.onRemoteStream === "function") {
         this.onRemoteStream(remoteId, entry.stream, {
           rol: entry.rol,
@@ -171,6 +185,11 @@ export class WebRTCAulaManager {
         iceState === "completed" ||
         connState === "connected";
 
+      if (isNowConnected && entry.disconnectTimer) {
+        clearTimeout(entry.disconnectTimer);
+        entry.disconnectTimer = null;
+      }
+
       if (entry.connected !== isNowConnected) {
         entry.connected = isNowConnected;
         if (typeof this.onConnectionChange === "function") {
@@ -180,6 +199,28 @@ export class WebRTCAulaManager {
 
       if (iceState === "failed" || connState === "failed" || connState === "closed") {
         this._removePeer(remoteId);
+      } else if (iceState === "disconnected" || connState === "disconnected") {
+        // Evitar cámara congelada durante 20-30s si el otro dispositivo cerró navegador o perdió señal
+        if (!entry.disconnectTimer) {
+          entry.disconnectTimer = setTimeout(() => {
+            entry.disconnectTimer = null;
+            if (this.destroyed) return;
+            const cur = this.peers.get(remoteId);
+            if (!cur) return;
+            const curIce = cur.pc.iceConnectionState;
+            const curConn = cur.pc.connectionState;
+            if (
+              curIce === "disconnected" ||
+              curIce === "failed" ||
+              curIce === "closed" ||
+              curConn === "disconnected" ||
+              curConn === "failed" ||
+              curConn === "closed"
+            ) {
+              this._removePeer(remoteId);
+            }
+          }, 2500);
+        }
       }
     };
 
@@ -192,6 +233,15 @@ export class WebRTCAulaManager {
   _removePeer(remoteId) {
     const entry = this.peers.get(remoteId);
     if (!entry) return;
+    if (entry.disconnectTimer) {
+      clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = null;
+    }
+    try {
+      entry.stream?.getTracks().forEach((t) => {
+        try { t.stop(); } catch {}
+      });
+    } catch {}
     try {
       entry.pc.onicecandidate = null;
       entry.pc.ontrack = null;
@@ -207,6 +257,27 @@ export class WebRTCAulaManager {
     if (typeof this.onConnectionChange === "function") {
       this.onConnectionChange(this.hasConnectedPeer(), remoteId, entry.rol);
     }
+  }
+
+  removePeerByIdentity(userId = "", nombre = "", peerId = "") {
+    const uidStr = userId != null ? String(userId).trim() : "";
+    const nomLower = String(nombre || "").trim().toLowerCase();
+    const pidStr = String(peerId || "").trim();
+    const toRemove = [];
+
+    for (const [remoteId, entry] of this.peers.entries()) {
+      const eUid = entry.userId != null ? String(entry.userId).trim() : "";
+      const eNom = String(entry.nombre || "").trim().toLowerCase();
+      if (
+        (pidStr && remoteId === pidStr) ||
+        (uidStr && (eUid === uidStr || remoteId.includes(`_${uidStr}_`))) ||
+        (nomLower && eNom && eNom === nomLower)
+      ) {
+        toRemove.push(remoteId);
+      }
+    }
+
+    toRemove.forEach((rid) => this._removePeer(rid));
   }
 
   async handleSignal(msg) {
@@ -337,12 +408,21 @@ export class WebRTCAulaManager {
       this.sendSignal({
         tipo: "webrtc_leave",
         sender_id: this.peerId,
+        sender_user_id: this.userId,
         sender_role: this.rol,
         sender_name: this.nombre
       });
     } catch {}
     for (const remoteId of Array.from(this.peers.keys())) {
       const entry = this.peers.get(remoteId);
+      if (entry?.disconnectTimer) {
+        clearTimeout(entry.disconnectTimer);
+      }
+      try {
+        entry?.stream?.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+      } catch {}
       try { entry?.pc?.close(); } catch {}
     }
     this.peers.clear();
