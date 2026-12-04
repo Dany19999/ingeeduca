@@ -8,21 +8,20 @@ const MEDIAPIPE_WASM_CDNS = [
 const FACE_LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
-const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const clamp01 = (v) => clamp(v, 0, 1);
 
 const dist2D = (a, b) => {
   if (!a || !b) return 0;
-  const dx = a.x - b.x;
-  const dy = a.y - b.y;
-  return Math.hypot(dx, dy);
+  return Math.hypot(a.x - b.x, a.y - b.y);
 };
 
 /**
- * Calcula Eye Aspect Ratio (EAR) geométrico para detectar ojos caídos / somnolencia real.
+ * Eye Aspect Ratio (EAR) geométrico para medir apertura ocular real.
  */
 const calcEAR = (lm, p1, p2, p3, p4, p5, p6) => {
   const horiz = dist2D(lm[p1], lm[p4]);
-  if (horiz < 0.001) return 0.3;
+  if (horiz < 0.001) return 0.28;
   const vert1 = dist2D(lm[p2], lm[p6]);
   const vert2 = dist2D(lm[p3], lm[p5]);
   return (vert1 + vert2) / (2 * horiz);
@@ -48,47 +47,82 @@ const extractHeadPoseDeg = (matrixData) => {
   return { yawDeg, pitchDeg };
 };
 
+// EMA de 5 frames: alpha = 2 / (N + 1) = 2 / 6 = 0.3333
+const EMA_ALPHA = 2 / (5 + 1);
+const CALIBRATION_DURATION_MS = 2500;
+const DISTRACTED_HOLD_MS = 2500;
+const SAD_HOLD_MS = 2000;
+
 /**
- * Motor biométrico facial 3D en tiempo real v2 (MediaPipe Face Landmarker +
- * 52 Blendshapes + Matriz de Pose 3D + Geometría de boca y ojos EAR).
- *
- * Detecta en tiempo real (< 350 ms):
- *  - Atento: rostro centrado mirando a pantalla y expresión estable
- *  - Alegre: sonrisa natural o amplia (mouthSmile + cheekSquint + comisuras elevadas)
- *  - Triste: ceño/comisuras bajas, gesto de preocupación/puchero, bostezo u ojos cerrados sostenidos
- *  - Distraído: giro de cabeza (>= 17°), mirada hacia abajo/costado o ausencia de rostro
+ * Motor biométrico facial 3D 100% real (MediaPipe FaceLandmarker + Blendshapes).
+ * - Autocalibración automática de postura neutral durante 2.5s (funciona en celular vertical y laptop).
+ * - Todas las desviaciones de mirada/cabeza son 100% relativas al baseline calibrado.
+ * - Suavizado exponencial EMA de 5 frames sobre landmarks/blendshapes reales.
+ * - Clasificación estricta:
+ *   • Atento: deltaYaw < 22° y deltaPitch < 20°, ojos abiertos -> 80% a 98%
+ *   • Alegre: mouthSmile > 0.45 con mirada en clase -> 88% a 100%
+ *   • Triste: mouthFrown > 0.40 y browInnerUp > 0.38 sostenido > 2.0s -> 45% a 65%
+ *   • Distraído: deltaYaw >= 22° o deltaPitch >= 20° o rostro ausente sostenido > 2.5s -> 15% a 35%
  */
 export class FaceEmotionEngine {
   constructor() {
     this.landmarker = null;
     this.lastTimestamp = 0;
     this.lastVideoTime = -1;
-    this.consecutiveDrowsyFrames = 0;
-    this.noFaceFrames = 0;
-    this.activeClass = "atento";
     this.lastResult = null;
     this.bsMap = Object.create(null);
 
     this.resetCalibration();
-
-    this.smoothed = {
-      atento: 0.82,
-      distraido: 0.06,
-      triste: 0.06,
-      alegre: 0.06
-    };
   }
 
   resetCalibration() {
-    this.baselineSamples = 0;
-    this.yawBaseline = 0;
-    this.pitchBaseline = 0;
-    this.pitchRatioBaseline = 0.17;
-    this.smileBaseline = 0.04;
-    this.frownBaseline = 0.05;
-    this.browInnerBaseline = 0.05;
-    this.browDownBaseline = 0.06;
-    this.droopBaseline = 0.002;
+    this.calibrationStartMs = null;
+    this.isCalibrated = false;
+    this.calSamples = 0;
+
+    // Acumuladores de baseline (2.5 segundos)
+    this.sumYaw = 0;
+    this.sumPitch = 0;
+    this.sumEAR = 0;
+    this.sumLookDown = 0;
+    this.sumLookLeft = 0;
+    this.sumLookRight = 0;
+    this.sumSmile = 0;
+    this.sumFrown = 0;
+    this.sumBrowInner = 0;
+
+    // Valores de postura neutral calibrados
+    this.baselineYaw = 0;
+    this.baselinePitch = 0;
+    this.baselineEAR = 0.28;
+    this.baselineLookDown = 0.25;
+    this.baselineLookLeft = 0.15;
+    this.baselineLookRight = 0.15;
+    this.baselineSmile = 0.05;
+    this.baselineFrown = 0.05;
+    this.baselineBrowInner = 0.05;
+
+    // Estado EMA de 5 frames
+    this.emaInitialized = false;
+    this.ema = {
+      yaw: 0,
+      pitch: 0,
+      ear: 0.28,
+      lookDown: 0,
+      lookLeft: 0,
+      lookRight: 0,
+      smile: 0,
+      frown: 0,
+      browInner: 0,
+      blink: 0
+    };
+
+    // Temporizadores reales de persistencia (ms)
+    this.distractedSinceMs = null;
+    this.sadSinceMs = null;
+    this.noFaceSinceMs = null;
+    this.eyesClosedSinceMs = null;
+    this.activeClass = "atento";
   }
 
   async init() {
@@ -146,6 +180,27 @@ export class FaceEmotionEngine {
     return ["atento", "distraido", "triste", "alegre"];
   }
 
+  _updateEma(raw) {
+    if (!this.emaInitialized) {
+      this.ema = { ...raw };
+      this.emaInitialized = true;
+      return this.ema;
+    }
+    const a = EMA_ALPHA;
+    const inv = 1 - a;
+    this.ema.yaw = a * raw.yaw + inv * this.ema.yaw;
+    this.ema.pitch = a * raw.pitch + inv * this.ema.pitch;
+    this.ema.ear = a * raw.ear + inv * this.ema.ear;
+    this.ema.lookDown = a * raw.lookDown + inv * this.ema.lookDown;
+    this.ema.lookLeft = a * raw.lookLeft + inv * this.ema.lookLeft;
+    this.ema.lookRight = a * raw.lookRight + inv * this.ema.lookRight;
+    this.ema.smile = a * raw.smile + inv * this.ema.smile;
+    this.ema.frown = a * raw.frown + inv * this.ema.frown;
+    this.ema.browInner = a * raw.browInner + inv * this.ema.browInner;
+    this.ema.blink = a * raw.blink + inv * this.ema.blink;
+    return this.ema;
+  }
+
   predict(videoEl) {
     if (!this.landmarker || !videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
       return [];
@@ -160,8 +215,8 @@ export class FaceEmotionEngine {
     }
     this.lastVideoTime = videoEl.currentTime;
 
-    const now = Math.round(performance.now());
-    const timestampMs = now > this.lastTimestamp ? now : this.lastTimestamp + 1;
+    const nowMs = Math.round(performance.now());
+    const timestampMs = nowMs > this.lastTimestamp ? nowMs : this.lastTimestamp + 1;
     this.lastTimestamp = timestampMs;
 
     const result = this.landmarker.detectForVideo(videoEl, timestampMs);
@@ -171,31 +226,44 @@ export class FaceEmotionEngine {
       Array.isArray(result?.faceBlendshapes) &&
       result.faceBlendshapes.length > 0;
 
-    let rawAtento = 0.75;
-    let rawDistraido = 0.08;
-    let rawTriste = 0.08;
-    let rawAlegre = 0.09;
+    let bestClass = "atento";
+    let atencionExacta = 92;
     let motivo = "Mirada centrada en clase";
+    let probs = { atento: 0.90, distraido: 0.03, triste: 0.03, alegre: 0.04 };
+    let deltaYaw = 0;
+    let deltaPitch = 0;
 
     if (!hasFace) {
-      this.noFaceFrames += 1;
-      this.consecutiveDrowsyFrames = 0;
+      this.sadSinceMs = null;
+      this.eyesClosedSinceMs = null;
 
-      if (this.noFaceFrames >= 3) {
-        rawAtento = 0.03;
-        rawDistraido = 0.92;
-        rawTriste = 0.03;
-        rawAlegre = 0.02;
-        motivo = "Rostro fuera de cámara";
+      if (this.noFaceSinceMs === null) {
+        this.noFaceSinceMs = nowMs;
+      }
+      if (this.distractedSinceMs === null) {
+        this.distractedSinceMs = nowMs;
+      }
+
+      const sinRostroMs = nowMs - this.noFaceSinceMs;
+      if (sinRostroMs >= DISTRACTED_HOLD_MS) {
+        bestClass = "distraido";
+        // Sin rostro sostenido > 2.5s -> atención entre 15% y 25%
+        const extraRatio = clamp01((sinRostroMs - DISTRACTED_HOLD_MS) / 3000);
+        atencionExacta = Math.round(25 - extraRatio * 10); // 25% -> 15%
+        probs = { atento: 0.04, distraido: 0.90, triste: 0.03, alegre: 0.03 };
+        motivo = "Rostro fuera de cámara (>2.5s)";
       } else {
-        rawAtento = this.smoothed.atento;
-        rawDistraido = this.smoothed.distraido;
-        rawTriste = this.smoothed.triste;
-        rawAlegre = this.smoothed.alegre;
-        motivo = "Buscando rostro...";
+        // Breve oclusión (< 2.5s): mantener estado previo estable sin falso positivo instantáneo
+        bestClass = this.activeClass === "distraido" ? "distraido" : "atento";
+        atencionExacta = bestClass === "distraido" ? 28 : 84;
+        probs =
+          bestClass === "distraido"
+            ? { atento: 0.12, distraido: 0.80, triste: 0.04, alegre: 0.04 }
+            : { atento: 0.82, distraido: 0.10, triste: 0.04, alegre: 0.04 };
+        motivo = "Detectando rostro...";
       }
     } else {
-      this.noFaceFrames = 0;
+      this.noFaceSinceMs = null;
       const lm = result.faceLandmarks[0];
       const categories = result.faceBlendshapes[0]?.categories || [];
       const matrixData = result?.facialTransformationMatrixes?.[0]?.data || null;
@@ -206,245 +274,230 @@ export class FaceEmotionEngine {
       }
       const g = (name) => bs[name] || 0;
 
-      // === A. GEOMETRÍA FACIAL DIRECTA (normalizada por altura del rostro) ===
-      const forehead = lm[10];
-      const chin = lm[152];
-      const nose = lm[1];
-      const leftEdge = lm[234];
-      const rightEdge = lm[454];
-      const mouthLeft = lm[61];
-      const mouthRight = lm[291];
-      const upperLip = lm[13];
-      const lowerLip = lm[14];
-
-      const faceHeight = Math.max(0.05, dist2D(forehead, chin));
-
-      // Curvatura geométrica de la boca:
-      // > 0 cuando las comisuras suben (sonrisa), < 0 cuando las comisuras caen (triste)
-      let mouthCornerLift = 0;
-      if (mouthLeft && mouthRight && upperLip && lowerLip) {
-        const lipCenterY = (upperLip.y + lowerLip.y) * 0.5;
-        const cornersY = (mouthLeft.y + mouthRight.y) * 0.5;
-        mouthCornerLift = (lipCenterY - cornersY) / faceHeight;
-      }
-
-      // Eye Aspect Ratio (EAR) promedio de ambos ojos
+      // 1. Geometría ocular (EAR)
       const earLeft = calcEAR(lm, 33, 160, 158, 133, 153, 144);
       const earRight = calcEAR(lm, 362, 385, 387, 263, 373, 380);
       const earAvg = (earLeft + earRight) * 0.5;
 
-      // === B. POSE 3D REAL (Yaw & Pitch en grados) ===
+      // 2. Pose 3D real de cabeza (yaw & pitch en grados)
       const pose3D = extractHeadPoseDeg(matrixData);
-
       let yawDeg = 0;
       let pitchDeg = 0;
-      let pitchRatio = 0.17;
 
       if (pose3D) {
         yawDeg = pose3D.yawDeg;
         pitchDeg = pose3D.pitchDeg;
-      } else if (nose && leftEdge && rightEdge) {
-        const faceWidth = Math.max(0.001, Math.abs(rightEdge.x - leftEdge.x));
-        const distLeft = Math.abs(nose.x - leftEdge.x);
-        const distRight = Math.abs(rightEdge.x - nose.x);
-        yawDeg = ((distLeft - distRight) / faceWidth) * 55;
-      }
-
-      if (nose && forehead && chin) {
-        const distTop = Math.max(0.001, nose.y - forehead.y);
-        const distBottom = Math.max(0.001, chin.y - nose.y);
-        pitchRatio = (distTop - distBottom) / (distTop + distBottom);
-        if (!pose3D) {
-          pitchDeg = (pitchRatio - 0.17) * 95;
+      } else {
+        const nose = lm[1];
+        const leftEdge = lm[234];
+        const rightEdge = lm[454];
+        const forehead = lm[10];
+        const chin = lm[152];
+        if (nose && leftEdge && rightEdge) {
+          const faceWidth = Math.max(0.001, Math.abs(rightEdge.x - leftEdge.x));
+          yawDeg = ((Math.abs(nose.x - leftEdge.x) - Math.abs(rightEdge.x - nose.x)) / faceWidth) * 55;
+        }
+        if (nose && forehead && chin) {
+          const distTop = Math.max(0.001, nose.y - forehead.y);
+          const distBottom = Math.max(0.001, chin.y - nose.y);
+          pitchDeg = ((distTop - distBottom) / (distTop + distBottom) - 0.17) * 95;
         }
       }
 
-      // Blendshapes clave
-      const smile = (g("mouthSmileLeft") + g("mouthSmileRight")) * 0.5;
-      const cheek = (g("cheekSquintLeft") + g("cheekSquintRight")) * 0.5;
-      const frown = (g("mouthFrownLeft") + g("mouthFrownRight")) * 0.5;
-      const browInner = g("browInnerUp");
-      const browDown = (g("browDownLeft") + g("browDownRight")) * 0.5;
-      const eyeBlink = (g("eyeBlinkLeft") + g("eyeBlinkRight")) * 0.5;
-      const jawOpen = g("jawOpen");
-      const pout = Math.max(
-        g("mouthShrugLower"),
-        g("mouthShrugUpper") * 0.75,
-        (g("mouthPressLeft") + g("mouthPressRight")) * 0.55,
-        g("mouthPucker") * 0.7
-      );
-
-      // === C. AUTO-CALIBRACIÓN RÁPIDA DE ROSTRO NEUTRO (primeros ~10 frames frontales) ===
-      const pareceFrontalYNeutro =
-        Math.abs(yawDeg) < 15 &&
-        smile < 0.22 &&
-        frown < 0.25 &&
-        browInner < 0.28 &&
-        eyeBlink < 0.45 &&
-        jawOpen < 0.35;
-
-      if (this.baselineSamples < 10 && pareceFrontalYNeutro) {
-        const w = this.baselineSamples === 0 ? 1.0 : 0.22;
-        this.yawBaseline = this.yawBaseline * (1 - w) + yawDeg * w;
-        this.pitchBaseline = this.pitchBaseline * (1 - w) + pitchDeg * w;
-        this.pitchRatioBaseline = this.pitchRatioBaseline * (1 - w) + pitchRatio * w;
-        this.smileBaseline = Math.min(0.11, this.smileBaseline * (1 - w) + smile * w);
-        this.frownBaseline = Math.min(0.14, this.frownBaseline * (1 - w) + frown * w);
-        this.browInnerBaseline = Math.min(0.14, this.browInnerBaseline * (1 - w) + browInner * w);
-        this.browDownBaseline = Math.min(0.16, this.browDownBaseline * (1 - w) + browDown * w);
-        this.droopBaseline = Math.min(0.015, this.droopBaseline * (1 - w) + Math.max(0, -mouthCornerLift) * w);
-        this.baselineSamples += 1;
-      }
-
-      // === 1. ALEGRE (Sonrisa natural o amplia) ===
-      const smileDelta = Math.max(0, smile - this.smileBaseline);
-      const liftBonus = Math.max(0, mouthCornerLift - 0.008) * 14;
-      const alegreIntensity = clamp01(
-        Math.max(0, smileDelta - 0.11) * 2.75 + cheek * 0.65 + liftBonus
-      );
-
-      // === 2. TRISTE / FATIGA (Comisuras caídas + cejas tristes + puchero + ojos cerrados / bostezo) ===
-      const frownDelta = Math.max(0, frown - this.frownBaseline);
-      const browInnerDelta = Math.max(0, browInner - this.browInnerBaseline);
-      const browDownDelta = Math.max(0, browDown - this.browDownBaseline);
-      const droopDelta = Math.max(0, -mouthCornerLift - this.droopBaseline);
-
-      // Somnolencia sostenida (parpadeo normal dura ~1 frame; ojos cerrados/pesados >= 4 frames ~0.75s)
-      const eyesClosedNow = eyeBlink > 0.48 || earAvg < 0.185;
-      if (eyesClosedNow) {
-        this.consecutiveDrowsyFrames = Math.min(12, this.consecutiveDrowsyFrames + 1);
-      } else {
-        this.consecutiveDrowsyFrames = Math.max(0, this.consecutiveDrowsyFrames - 2);
-      }
-
-      const drowsyBoost = this.consecutiveDrowsyFrames >= 4 ? 0.88 : 0;
-      const yawnBoost = jawOpen > 0.48 && smile < 0.20 ? 0.75 : 0;
-
-      const sadMouth = clamp01(
-        Math.max(0, frownDelta - 0.045) * 3.1 + Math.max(0, droopDelta - 0.005) * 26
-      );
-      const sadBrows = clamp01(
-        Math.max(0, browInnerDelta - 0.06) * 2.5 + Math.max(0, browDownDelta - 0.10) * 1.45
-      );
-      const sadPout =
-        browInnerDelta > 0.08 || frownDelta > 0.06 || droopDelta > 0.006
-          ? clamp01(Math.max(0, pout - 0.09) * 1.75)
-          : 0;
-
-      const sadSynergy = sadMouth > 0.18 && sadBrows > 0.18 ? 0.28 : 0;
-      const sadCombo = sadMouth * 0.68 + sadBrows * 0.58 + sadPout * 0.42 + sadSynergy;
-
-      // Si el usuario está sonriendo claramente, suprimir señal triste
-      const smileSuppress = smile > 0.24 ? 0.12 : 1.0;
-      const tristeIntensity = clamp01(sadCombo * smileSuppress + drowsyBoost + yawnBoost);
-
-      // === 3. DISTRAÍDO (Giro 3D de cabeza + inclinación vertical + mirada desviada) ===
-      const absYaw = Math.abs(yawDeg - this.yawBaseline);
-      const absPitch = Math.abs(pitchDeg - this.pitchBaseline);
-      const pitchRatioDelta = Math.abs(pitchRatio - this.pitchRatioBaseline);
-
-      // Giro lateral >= 17° -> distraído; >= 30° -> 100%
-      const yawIntensity = clamp01((absYaw - 15) / 16);
-      // Mirando abajo (celular/mesa) o techo >= 15° -> distraído
-      const pitchIntensity = Math.max(
-        clamp01((absPitch - 14) / 15),
-        clamp01((pitchRatioDelta - 0.15) * 3.4)
-      );
-
-      // Desvío ocular (mirando a los costados o abajo sin mover mucho la cabeza)
+      // 3. Blendshapes reales solicitados
+      const lookDown = (g("eyeLookDownLeft") + g("eyeLookDownRight")) * 0.5;
       const lookRight = (g("eyeLookOutLeft") + g("eyeLookInRight")) * 0.5;
       const lookLeft = (g("eyeLookInLeft") + g("eyeLookOutRight")) * 0.5;
-      const lookSide = Math.max(lookLeft, lookRight);
-      const lookDown = (g("eyeLookDownLeft") + g("eyeLookDownRight")) * 0.5;
-      const gazeIntensity = clamp01(
-        Math.max((lookSide - 0.38) * 2.4, (lookDown - 0.50) * 2.15)
-      );
+      const smile = (g("mouthSmileLeft") + g("mouthSmileRight")) * 0.5;
+      const frown = (g("mouthFrownLeft") + g("mouthFrownRight")) * 0.5;
+      const browInner = g("browInnerUp");
+      const blink = (g("eyeBlinkLeft") + g("eyeBlinkRight")) * 0.5;
 
-      const distraidoIntensity = clamp01(Math.max(yawIntensity, pitchIntensity, gazeIntensity));
+      // 4. Suavizado exponencial EMA de 5 frames
+      const smooth = this._updateEma({
+        yaw: yawDeg,
+        pitch: pitchDeg,
+        ear: earAvg,
+        lookDown,
+        lookLeft,
+        lookRight,
+        smile,
+        frown,
+        browInner,
+        blink
+      });
 
-      // === 4. MAPEO PROBABILÍSTICO CALIBRADO (sin sesgo artificial hacia Atento) ===
-      const peakEmotion = Math.max(distraidoIntensity, alegreIntensity, tristeIntensity);
-      let sAtento;
-      let sDistraido;
-      let sTriste;
-      let sAlegre;
-
-      if (distraidoIntensity >= 0.36) {
-        // Prioridad a distracción si voltea cabeza o desvía la mirada claramente
-        sDistraido = 0.45 + distraidoIntensity * 0.55;
-        sAtento = clamp01(0.24 - distraidoIntensity * 0.20);
-        sAlegre = alegreIntensity * 0.22;
-        sTriste = tristeIntensity * 0.22;
-        motivo =
-          yawIntensity >= pitchIntensity && yawIntensity >= gazeIntensity
-            ? "Cabeza girada fuera de pantalla"
-            : pitchIntensity >= gazeIntensity
-            ? "Mirando abajo / fuera de clase"
-            : "Mirada desviada";
-      } else if (peakEmotion >= 0.30) {
-        // Expresión clara detectada (Alegre o Triste) -> supera limpiamente a Atento
-        sAtento = clamp01(0.26 - peakEmotion * 0.20);
-        sDistraido = distraidoIntensity * 0.35;
-        sAlegre = alegreIntensity >= 0.30 ? 0.40 + alegreIntensity * 0.60 : alegreIntensity * 0.28;
-        sTriste = tristeIntensity >= 0.30 ? 0.40 + tristeIntensity * 0.60 : tristeIntensity * 0.28;
-
-        if (alegreIntensity >= tristeIntensity) {
-          motivo = smile > 0.45 ? "Sonrisa amplia detectada" : "Expresión alegre";
-        } else {
-          motivo =
-            drowsyBoost > 0
-              ? "Fatiga / ojos cerrados"
-              : yawnBoost > 0
-              ? "Bostezo / cansancio"
-              : "Expresión triste o decaída";
+      // 5. Autocalibración automática de postura neutral durante 2.5 segundos
+      if (!this.isCalibrated) {
+        if (this.calibrationStartMs === null) {
+          this.calibrationStartMs = nowMs;
         }
+        const elapsedCal = nowMs - this.calibrationStartMs;
+
+        // Acumular muestras reales del estudiante mirando su pantalla (celular vertical o laptop)
+        this.calSamples += 1;
+        this.sumYaw += yawDeg;
+        this.sumPitch += pitchDeg;
+        this.sumEAR += earAvg;
+        this.sumLookDown += lookDown;
+        this.sumLookLeft += lookLeft;
+        this.sumLookRight += lookRight;
+        this.sumSmile += smile;
+        this.sumFrown += frown;
+        this.sumBrowInner += browInner;
+
+        this.baselineYaw = this.sumYaw / this.calSamples;
+        this.baselinePitch = this.sumPitch / this.calSamples;
+        this.baselineEAR = Math.max(0.16, this.sumEAR / this.calSamples);
+        this.baselineLookDown = this.sumLookDown / this.calSamples;
+        this.baselineLookLeft = this.sumLookLeft / this.calSamples;
+        this.baselineLookRight = this.sumLookRight / this.calSamples;
+        this.baselineSmile = Math.min(0.20, this.sumSmile / this.calSamples);
+        this.baselineFrown = Math.min(0.22, this.sumFrown / this.calSamples);
+        this.baselineBrowInner = Math.min(0.22, this.sumBrowInner / this.calSamples);
+
+        if (elapsedCal >= CALIBRATION_DURATION_MS && this.calSamples >= 3) {
+          this.isCalibrated = true;
+        }
+
+        const restante = Math.max(0.1, (CALIBRATION_DURATION_MS - elapsedCal) / 1000).toFixed(1);
+        bestClass = "atento";
+        atencionExacta = 94;
+        probs = { atento: 0.94, distraido: 0.02, triste: 0.02, alegre: 0.02 };
+        motivo = this.isCalibrated
+          ? "Postura calibrada • Mirada en clase"
+          : `Calibrando postura neutral (${restante}s)...`;
       } else {
-        // Rostro centrado, ojos abiertos y sin emoción marcada -> Atento
-        sAtento = 0.82 - peakEmotion * 0.45;
-        sDistraido = Math.max(0.03, distraidoIntensity * 0.55);
-        sAlegre = Math.max(0.03, alegreIntensity * 0.55);
-        sTriste = Math.max(0.03, tristeIntensity * 0.55);
-        motivo = "Mirada centrada en clase";
-      }
+        // 6. Desviaciones 100% RELATIVAS al baseline calibrado (inmune a ángulo de celular en vertical)
+        deltaYaw = Math.abs(smooth.yaw - this.baselineYaw);
+        deltaPitch = Math.abs(smooth.pitch - this.baselinePitch);
+        const deltaLookDown = Math.max(0, smooth.lookDown - this.baselineLookDown);
+        const deltaLookSide = Math.max(
+          Math.max(0, smooth.lookLeft - this.baselineLookLeft),
+          Math.max(0, smooth.lookRight - this.baselineLookRight)
+        );
 
-      const suma = sAtento + sDistraido + sTriste + sAlegre;
-      rawAtento = sAtento / suma;
-      rawDistraido = sDistraido / suma;
-      rawTriste = sTriste / suma;
-      rawAlegre = sAlegre / suma;
+        // Detección de ojos cerrados sostenidos (sin confundir con parpadeo normal < 0.4s)
+        const ojosCerradosAhora =
+          smooth.blink > 0.68 && smooth.ear < this.baselineEAR * 0.62;
+        if (ojosCerradosAhora) {
+          if (this.eyesClosedSinceMs === null) this.eyesClosedSinceMs = nowMs;
+        } else {
+          this.eyesClosedSinceMs = null;
+        }
+        const ojosCerradosSostenidos =
+          this.eyesClosedSinceMs !== null && nowMs - this.eyesClosedSinceMs >= DISTRACTED_HOLD_MS;
+
+        // Condición de desviación fuera de pantalla (deltaYaw >= 22° o deltaPitch >= 20° o desvío ocular extremo relativo)
+        const miradaFueraPantalla =
+          deltaYaw >= 22 ||
+          deltaPitch >= 20 ||
+          (deltaLookSide >= 0.48 && deltaYaw >= 14) ||
+          (deltaLookDown >= 0.50 && deltaPitch >= 14) ||
+          ojosCerradosSostenidos;
+
+        if (miradaFueraPantalla) {
+          if (this.distractedSinceMs === null) this.distractedSinceMs = nowMs;
+        } else {
+          this.distractedSinceMs = null;
+        }
+
+        const distraidoConfirmado =
+          this.distractedSinceMs !== null &&
+          nowMs - this.distractedSinceMs >= DISTRACTED_HOLD_MS;
+
+        // Condición real de Triste: mouthFrown > 0.40 y browInnerUp > 0.38 sostenido > 2.0s (sin sonrisa)
+        const gestoTristeReal =
+          !miradaFueraPantalla &&
+          smooth.smile < 0.30 &&
+          smooth.frown > 0.40 &&
+          smooth.browInner > 0.38;
+
+        if (gestoTristeReal) {
+          if (this.sadSinceMs === null) this.sadSinceMs = nowMs;
+        } else {
+          this.sadSinceMs = null;
+        }
+
+        const tristeConfirmado =
+          this.sadSinceMs !== null && nowMs - this.sadSinceMs >= SAD_HOLD_MS;
+
+        // Condición real de Alegre: mouthSmile > 0.45 con mirada centrada en clase
+        const alegreConfirmado =
+          !miradaFueraPantalla && !ojosCerradosSostenidos && smooth.smile > 0.45;
+
+        if (distraidoConfirmado) {
+          bestClass = "distraido";
+          // Severidad real de desviación -> atención exacta entre 15% y 35%
+          const devNorm = clamp01(
+            Math.max(
+              (deltaYaw - 22) / 28,
+              (deltaPitch - 20) / 26,
+              ojosCerradosSostenidos ? 0.8 : 0
+            )
+          );
+          atencionExacta = Math.round(clamp(35 - devNorm * 20, 15, 35));
+          const pDist = clamp(0.75 + devNorm * 0.20, 0.75, 0.95);
+          probs = {
+            atento: (1 - pDist) * 0.5,
+            distraido: pDist,
+            triste: (1 - pDist) * 0.25,
+            alegre: (1 - pDist) * 0.25
+          };
+          motivo = ojosCerradosSostenidos
+            ? "Ojos cerrados sostenidos (>2.5s)"
+            : deltaYaw >= deltaPitch
+            ? `Cabeza desviada ${Math.round(deltaYaw)}° (>2.5s)`
+            : `Mirada fuera de pantalla ${Math.round(deltaPitch)}° (>2.5s)`;
+        } else if (alegreConfirmado) {
+          bestClass = "alegre";
+          // Sonrisa real con mirada en clase -> atención exacta entre 88% y 100%
+          const smileStrength = clamp01((smooth.smile - 0.45) / 0.45);
+          const centerFactor = clamp01(1 - Math.max(deltaYaw / 22, deltaPitch / 20) * 0.35);
+          atencionExacta = Math.round(clamp(88 + (smileStrength * 0.65 + centerFactor * 0.35) * 12, 88, 100));
+          const pAlegre = clamp(0.72 + smileStrength * 0.24, 0.72, 0.96);
+          probs = {
+            atento: (1 - pAlegre) * 0.75,
+            distraido: (1 - pAlegre) * 0.10,
+            triste: (1 - pAlegre) * 0.15,
+            alegre: pAlegre
+          };
+          motivo = "Sonrisa natural detectada • En clase";
+        } else if (tristeConfirmado) {
+          bestClass = "triste";
+          // Comisuras descendidas + cejas internas elevadas > 2s -> atención exacta entre 45% y 65%
+          const sadStrength = clamp01(((smooth.frown - 0.40) + (smooth.browInner - 0.38)) / 0.80);
+          atencionExacta = Math.round(clamp(65 - sadStrength * 20, 45, 65));
+          const pTriste = clamp(0.70 + sadStrength * 0.24, 0.70, 0.94);
+          probs = {
+            atento: (1 - pTriste) * 0.65,
+            distraido: (1 - pTriste) * 0.25,
+            triste: pTriste,
+            alegre: (1 - pTriste) * 0.10
+          };
+          motivo = "Expresión triste o decaída (>2s)";
+        } else {
+          // Atento: mirada centrada dentro del margen calibrado (deltaYaw < 22° y deltaPitch < 20°) y ojos abiertos
+          bestClass = "atento";
+          const normYaw = clamp01(deltaYaw / 22);
+          const normPitch = clamp01(deltaPitch / 20);
+          const gazeOffset = Math.max(normYaw, normPitch);
+          // 0° de desvío -> ~97-98%; cerca del borde del margen (18-21°) -> ~80-84%
+          atencionExacta = Math.round(clamp(98 - gazeOffset * 18, 80, 98));
+          const pAtento = clamp(0.95 - gazeOffset * 0.18, 0.77, 0.96);
+          probs = {
+            atento: pAtento,
+            distraido: (1 - pAtento) * 0.45,
+            triste: (1 - pAtento) * 0.25,
+            alegre: (1 - pAtento) * 0.30
+          };
+          motivo = miradaFueraPantalla
+            ? "Mirada desviándose brevemente..."
+            : "Mirada centrada en clase";
+        }
+      }
     }
 
-    // Suavizado EMA rápido (alpha=0.65 a ~180 ms -> respuesta real en ~0.35 segundos)
-    const alpha = 0.65;
-    const invAlpha = 1 - alpha;
-    this.smoothed.atento = alpha * rawAtento + invAlpha * this.smoothed.atento;
-    this.smoothed.distraido = alpha * rawDistraido + invAlpha * this.smoothed.distraido;
-    this.smoothed.triste = alpha * rawTriste + invAlpha * this.smoothed.triste;
-    this.smoothed.alegre = alpha * rawAlegre + invAlpha * this.smoothed.alegre;
-
-    const totalSmooth =
-      this.smoothed.atento +
-      this.smoothed.distraido +
-      this.smoothed.triste +
-      this.smoothed.alegre;
-
-    const probs = {
-      atento: this.smoothed.atento / totalSmooth,
-      distraido: this.smoothed.distraido / totalSmooth,
-      triste: this.smoothed.triste / totalSmooth,
-      alegre: this.smoothed.alegre / totalSmooth
-    };
-
-    // Histéresis suave (+0.04) para evitar parpadeo en bordes
-    const currentProb = probs[this.activeClass] || 0;
-    let bestClass = this.activeClass;
-    let bestProb = currentProb + 0.04;
-    for (const cls of ["atento", "distraido", "triste", "alegre"]) {
-      if (probs[cls] > bestProb) {
-        bestProb = probs[cls];
-        bestClass = cls;
-      }
-    }
     this.activeClass = bestClass;
 
     const predicciones = [
@@ -457,7 +510,11 @@ export class FaceEmotionEngine {
     predicciones.meta = {
       motivo,
       rostroDetectado: hasFace,
-      claseEstable: bestClass
+      claseEstable: bestClass,
+      atencionExacta,
+      calibrando: !this.isCalibrated,
+      deltaYaw: Math.round(deltaYaw),
+      deltaPitch: Math.round(deltaPitch)
     };
 
     this.lastResult = predicciones;

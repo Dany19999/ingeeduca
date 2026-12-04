@@ -185,10 +185,9 @@ export default function AulaVirtual({
   const [vistaAlambre, setVistaAlambre] = useState(false);
   const [mostrarCotas, setMostrarCotas] = useState(true);
 
-  // Telemetría biométrica del estudiante
-  const [scoreAtencion, setScoreAtencion] = useState(96);
+  // Telemetría biométrica 100% real de la cámara del estudiante (MediaPipe 3D)
+  const [scoreAtencion, setScoreAtencion] = useState(94);
   const [emocionActual, setEmocionActual] = useState("Atento");
-  const [bloquearSimulacionManual, setBloquearSimulacionManual] = useState(false);
   const [notificacionMano, setNotificacionMano] = useState(null);
 
   // Integración Teachable Machine / TensorFlow.js
@@ -545,6 +544,9 @@ export default function AulaVirtual({
     setCamaraActiva(true);
     if (rol === "docente") {
       setCamaraDocenteActiva(true);
+    } else if (modeloIaRef.current?.resetCalibration) {
+      // Reiniciar baseline neutral de 2.5s cada vez que se enciende/cambia la cámara
+      modeloIaRef.current.resetCalibration();
     }
 
     // Conectar inmediatamente a los elementos video del DOM
@@ -1609,24 +1611,24 @@ export default function AulaVirtual({
     return "Atento";
   }, []);
 
-  // Calcula el porcentaje de atención de forma coherente según clase dominante y certeza
+  // Calcula el porcentaje de atención real dentro de los rangos calibrados por estado
   const calcularScoreAtencion = useCallback((claseNormalizada, certeza) => {
     const prob = typeof certeza === "number" && !isNaN(certeza) ? certeza : 0.9;
     switch (claseNormalizada) {
       case "Atento":
-        // Si dominante es atento, refleja certeza alta (85% - 98%)
-        return Math.max(85, Math.min(98, Math.round(85 + prob * 13)));
+        // Mirada centrada dentro del margen calibrado (80% - 98%)
+        return Math.max(80, Math.min(98, Math.round(80 + prob * 18)));
       case "Alegre":
-        // Refleja bienestar y alta atención (88% - 98%)
-        return Math.max(88, Math.min(98, Math.round(88 + prob * 10)));
+        // Sonrisa real con mirada en clase (88% - 100%)
+        return Math.max(88, Math.min(100, Math.round(88 + prob * 12)));
       case "Triste":
-        // Fatiga / decaimiento (45% - 65%)
-        return Math.max(45, Math.min(65, Math.round(65 - prob * 18)));
+        // Comisuras descendidas + cejas internas elevadas > 2s (45% - 65%)
+        return Math.max(45, Math.min(65, Math.round(65 - prob * 20)));
       case "Distraído":
-        // Si es distraído, baja acorde a la métrica (20% - 45%)
-        return Math.max(20, Math.min(45, Math.round(48 - prob * 24)));
+        // Desviación pronunciada o ausencia > 2.5s (15% - 35%)
+        return Math.max(15, Math.min(35, Math.round(35 - prob * 20)));
       default:
-        return 95;
+        return 92;
     }
   }, []);
 
@@ -1934,54 +1936,7 @@ export default function AulaVirtual({
     };
   }, [rol]);
 
-  // Función para cambiar manualmente el estado biométrico del estudiante en vivo
-  const cambiarEstadoManual = (nuevoEstado) => {
-    setEmocionActual(nuevoEstado);
-    let nuevoScore = 95;
-    if (nuevoEstado === "Atento") nuevoScore = 96;
-    else if (nuevoEstado === "Alegre") nuevoScore = 98;
-    else if (nuevoEstado === "Distraído") nuevoScore = 42;
-    else if (nuevoEstado === "Triste") nuevoScore = 55;
-
-    setScoreAtencion(nuevoScore);
-    setBloquearSimulacionManual(true);
-
-    // Emitir cambio de telemetría por WebSocket
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        tipo: "telemetria",
-        user: {
-          id: usuario?.id,
-          nombre: usuario?.nombre,
-          correo: usuario?.email || usuario?.correo,
-          rol,
-          emocion: nuevoEstado,
-          atencion: nuevoScore,
-          softwareActivo: clase?.software || "Autodesk Revit 2026"
-        }
-      }));
-    }
-
-    if (onEmitirMetrica) {
-      onEmitirMetrica({
-        estudiante: usuario?.nombre || "Estudiante",
-        emocion: nuevoEstado,
-        atencion: nuevoScore,
-        confianza: 98,
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    // Persistir de inmediato en PostgreSQL backend
-    enviarMetricasBackend(nuevoEstado, nuevoScore, 1.0);
-
-    // Reanudar la detección automática de IA después de 6 segundos
-    setTimeout(() => {
-      setBloquearSimulacionManual(false);
-    }, 6000);
-  };
-
-  // Bucle de inferencia en tiempo real controlado (600ms - 1000ms) con limpieza defensiva
+  // Bucle de inferencia biométrica 100% real en tiempo real (MediaPipe FaceLandmarker + Blendshapes)
   useEffect(() => {
     // Si no es estudiante, el modelo no cargó o la cámara no está activa, no iniciar bucle
     if (rol !== "estudiante" || !modeloCargado || !camaraActiva || estadoCamara !== "activa") {
@@ -2001,7 +1956,7 @@ export default function AulaVirtual({
       isPredictingRef.current = true;
       try {
         const tInicio = performance.now();
-        // Inferencia facial 3D MediaPipe para: atento, distraido, triste, alegre
+        // Inferencia facial 3D real: Atento, Distraído, Triste, Alegre
         const predicciones = await modeloIaRef.current.predict(videoEl);
         const tFin = performance.now();
         const nuevaLatencia = Math.max(4, Math.round(tFin - tInicio));
@@ -2011,8 +1966,8 @@ export default function AulaVirtual({
 
         const motivoIa = predicciones?.meta?.motivo || "";
         const claseEstable = predicciones?.meta?.claseEstable || "";
+        const atencionMotor = predicciones?.meta?.atencionExacta;
 
-        // Seleccionar la clase ganadora (respetando histéresis anti-parpadeo de MediaPipe 3D)
         let maxProb = -1;
         let mejorClaseRaw = claseEstable;
         for (const p of predicciones) {
@@ -2033,21 +1988,22 @@ export default function AulaVirtual({
         }
 
         const claseNormalizada = normalizarClasePredicha(mejorClaseRaw);
-        const nuevoScore = calcularScoreAtencion(claseNormalizada, maxProb);
+        const nuevoScore =
+          typeof atencionMotor === "number" && !isNaN(atencionMotor)
+            ? atencionMotor
+            : calcularScoreAtencion(claseNormalizada, maxProb);
         const certPct = Math.round(maxProb * 100);
 
-        // Registro de telemetría hacia el docente (sin disparar tarjetas ni popups automáticos al estudiante)
-        if (claseNormalizada === "Distraído" || nuevoScore < 45 || claseNormalizada === "Triste") {
+        // Reporte de telemetría hacia el docente (sin disparar tarjetas automáticas al alumno)
+        if (claseNormalizada === "Distraído" || claseNormalizada === "Triste") {
           conteoDistraccionRef.current += 1;
           if (conteoDistraccionRef.current >= 10) {
             const desc = claseNormalizada === "Triste"
-              ? "Fatiga detectada por Visión IA"
-              : "Distracción detectada por Visión IA";
-
-            // Emitir evento de incidente solo al backend/docente; la intervención en pantalla solo la dispara el docente
+              ? "Expresión triste o fatiga sostenida detectada por cámara"
+              : "Distracción sostenida (>2.5s) detectada por cámara";
             emitirAlertaIncidente("INCIDENTE_CONDUCTA", desc, nuevoScore);
           }
-        } else if (claseNormalizada === "Atento" || claseNormalizada === "Alegre") {
+        } else {
           conteoDistraccionRef.current = Math.max(0, conteoDistraccionRef.current - 2);
         }
 
@@ -2068,34 +2024,33 @@ export default function AulaVirtual({
           };
         });
 
-        // Si no está temporalmente bloqueado por un clic manual, actualizar UI y persistir
-        if (!bloquearSimulacionManual) {
-          setEmocionActual((prev) => (prev === claseNormalizada ? prev : claseNormalizada));
-          setScoreAtencion((prev) => (prev === nuevoScore ? prev : nuevoScore));
+        // Actualizar indicadores visuales en tiempo real (100% lectura biométrica, sin sobrescritura manual)
+        setEmocionActual((prev) => (prev === claseNormalizada ? prev : claseNormalizada));
+        setScoreAtencion((prev) => (prev === nuevoScore ? prev : nuevoScore));
 
-          // Emitir telemetría INMEDIATAMENTE si la emoción cambió, o cada 2s si se mantiene igual
-          const ahoraWs = Date.now();
-          const cambioEmocion = ultimaEmocionWsRef.current !== claseNormalizada;
-          if (cambioEmocion || ahoraWs - ultimoEnvioWsTelemetriaRef.current >= 2000) {
-            ultimoEnvioWsTelemetriaRef.current = ahoraWs;
-            ultimaEmocionWsRef.current = claseNormalizada;
-            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-              wsRef.current.send(JSON.stringify({
-                tipo: "telemetria",
-                user: {
-                  id: usuario?.id,
-                  nombre: usuario?.nombre,
-                  correo: usuario?.email || usuario?.correo,
-                  rol,
-                  emocion: claseNormalizada,
-                  atencion: nuevoScore,
-                  softwareActivo: clase?.software || "Autodesk Revit 2026"
-                }
-              }));
-            }
+        // Sincronizar estado real y porcentaje exacto por WebSocket y REST cada 2 segundos (o al cambiar emoción)
+        const ahora = Date.now();
+        const cambioEmocion = ultimaEmocionWsRef.current !== claseNormalizada;
+
+        if (cambioEmocion || ahora - ultimoEnvioWsTelemetriaRef.current >= 2000) {
+          ultimoEnvioWsTelemetriaRef.current = ahora;
+          ultimaEmocionWsRef.current = claseNormalizada;
+
+          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({
+              tipo: "telemetria",
+              user: {
+                id: usuario?.id,
+                nombre: usuario?.nombre,
+                correo: usuario?.email || usuario?.correo,
+                rol,
+                emocion: claseNormalizada,
+                atencion: nuevoScore,
+                softwareActivo: clase?.software || "Autodesk Revit 2026"
+              }
+            }));
           }
 
-          // Notificar vía onEmitirMetrica
           if (onEmitirMetrica) {
             onEmitirMetrica({
               estudiante: usuario?.nombre || "Estudiante",
@@ -2105,20 +2060,18 @@ export default function AulaVirtual({
               timestamp: new Date().toISOString()
             });
           }
+        }
 
-          // Persistir en PostgreSQL backend si cambió la emoción o cada 3.5 segundos
-          const ahora = Date.now();
-          if (cambioEmocion || ahora - ultimoEnvioMetricaRef.current >= 3500) {
-            ultimoEnvioMetricaRef.current = ahora;
-            enviarMetricasBackend(claseNormalizada, nuevoScore, maxProb);
-          }
+        if (cambioEmocion || ahora - ultimoEnvioMetricaRef.current >= 2000) {
+          ultimoEnvioMetricaRef.current = ahora;
+          enviarMetricasBackend(claseNormalizada, nuevoScore, maxProb);
         }
       } catch (err) {
         console.warn("[MediaPipe 3D] Inferencia omitida en este ciclo:", err?.message || err);
       } finally {
         isPredictingRef.current = false;
       }
-    }, 180); // Intervalo en tiempo real (~5.5 FPS) con pose 3D, EAR y auto-calibración
+    }, 180); // ~5.5 FPS con EMA de 5 frames y baseline calibrado de 2.5s
 
     return () => {
       cancelado = true;
@@ -2132,11 +2085,11 @@ export default function AulaVirtual({
     modeloCargado,
     camaraActiva,
     estadoCamara,
-    bloquearSimulacionManual,
     usuario,
     clase,
     onEmitirMetrica,
     enviarMetricasBackend,
+    emitirAlertaIncidente,
     normalizarClasePredicha,
     calcularScoreAtencion,
     obtenerVideoWebcamActivo
@@ -2569,26 +2522,31 @@ export default function AulaVirtual({
             estudiante_id: usuario?.id || "estudiante"
           })
         }).catch(() => {});
-      } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        // Notificar encendido inmediato de cámara a los pares WebRTC conectados
+      } else {
         if (rol === "estudiante") {
-          wsRef.current.send(JSON.stringify({
-            tipo: "STREAM_VIDEO_ESTUDIANTE",
-            aula_id: aulaId,
-            estudiante: usuario?.nombre || "Estudiante",
-            estudiante_id: usuario?.id || "estudiante",
-            camara_activa: true,
-            webrtc_signal: true,
-            frame_ts: Date.now()
-          }));
-        } else if (rol === "docente") {
-          wsRef.current.send(JSON.stringify({
-            tipo: "STREAM_VIDEO_DOCENTE",
-            aula_id: aulaId,
-            camara_activa: true,
-            webrtc_signal: true,
-            frame_ts: Date.now()
-          }));
+          modeloIaRef.current?.resetCalibration?.();
+        }
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          // Notificar encendido inmediato de cámara a los pares WebRTC conectados
+          if (rol === "estudiante") {
+            wsRef.current.send(JSON.stringify({
+              tipo: "STREAM_VIDEO_ESTUDIANTE",
+              aula_id: aulaId,
+              estudiante: usuario?.nombre || "Estudiante",
+              estudiante_id: usuario?.id || "estudiante",
+              camara_activa: true,
+              webrtc_signal: true,
+              frame_ts: Date.now()
+            }));
+          } else if (rol === "docente") {
+            wsRef.current.send(JSON.stringify({
+              tipo: "STREAM_VIDEO_DOCENTE",
+              aula_id: aulaId,
+              camara_activa: true,
+              webrtc_signal: true,
+              frame_ts: Date.now()
+            }));
+          }
         }
       }
     }
@@ -3615,31 +3573,30 @@ export default function AulaVirtual({
                             </button>
                           )}
                         </div>
-                        <div className="grid grid-cols-4 gap-1">
+                        {/* Indicadores visuales en tiempo real (100% lectura biométrica de cámara, sin sobrescritura manual) */}
+                        <div className="grid grid-cols-4 gap-1" role="status" aria-label="Estado emocional detectado por cámara">
                           {[
                             { id: "Atento", label: "Atento", emoji: "🎯" },
                             { id: "Distraído", label: "Distraído", emoji: "📱" },
                             { id: "Triste", label: "Triste", emoji: "😢" },
                             { id: "Alegre", label: "Alegre", emoji: "😊" }
-                          ].map((st) => (
-                            <button
-                              key={st.id}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                cambiarEstadoManual(st.id);
-                              }}
-                              className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer border ${
-                                emocionActual === st.id
-                                  ? "bg-slate-900 text-white border-slate-900 shadow-xs"
-                                  : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900"
-                              }`}
-                              title={`Marcar estado: ${st.label}`}
-                            >
-                              <span>{st.emoji}</span>
-                              <span className="truncate">{st.label}</span>
-                            </button>
-                          ))}
+                          ].map((st) => {
+                            const activo = emocionActual === st.id;
+                            return (
+                              <div
+                                key={st.id}
+                                className={`py-1 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition-all border select-none ${
+                                  activo
+                                    ? "bg-slate-900 text-white border-slate-900 shadow-xs"
+                                    : "bg-slate-50 text-slate-400 border-slate-200/80 opacity-65"
+                                }`}
+                                title={activo ? `Detectado en vivo: ${st.label}` : `${st.label} (inactivo)`}
+                              >
+                                <span>{st.emoji}</span>
+                                <span className="truncate">{st.label}</span>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
@@ -3807,27 +3764,29 @@ export default function AulaVirtual({
                         </button>
                       )}
                     </div>
-                    <div className="grid grid-cols-4 gap-1">
+                    {/* Indicadores visuales en tiempo real en móvil (100% lectura biométrica de cámara) */}
+                    <div className="grid grid-cols-4 gap-1" role="status" aria-label="Estado emocional detectado por cámara">
                       {[
                         { id: "Atento", label: "Atento", emoji: "🎯" },
                         { id: "Distraído", label: "Distraído", emoji: "📱" },
                         { id: "Triste", label: "Triste", emoji: "😢" },
                         { id: "Alegre", label: "Alegre", emoji: "😊" }
-                      ].map((st) => (
-                        <button
-                          key={st.id}
-                          type="button"
-                          onClick={() => cambiarEstadoManual(st.id)}
-                          className={`min-w-0 py-1.5 px-1 rounded-lg text-[10px] leading-tight font-bold flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 transition-all cursor-pointer border ${
-                            emocionActual === st.id
-                              ? "bg-slate-900 text-white border-slate-900 shadow-xs"
-                              : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
-                          }`}
-                        >
-                          <span className="leading-none">{st.emoji}</span>
-                          <span className="truncate w-full text-center sm:w-auto">{st.label}</span>
-                        </button>
-                      ))}
+                      ].map((st) => {
+                        const activo = emocionActual === st.id;
+                        return (
+                          <div
+                            key={st.id}
+                            className={`min-w-0 py-1.5 px-1 rounded-lg text-[10px] leading-tight font-bold flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 transition-all border select-none ${
+                              activo
+                                ? "bg-slate-900 text-white border-slate-900 shadow-xs"
+                                : "bg-slate-50 text-slate-400 border-slate-200/80 opacity-65"
+                            }`}
+                          >
+                            <span className="leading-none">{st.emoji}</span>
+                            <span className="truncate w-full text-center sm:w-auto">{st.label}</span>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
